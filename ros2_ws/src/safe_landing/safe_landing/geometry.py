@@ -98,3 +98,17 @@ def beam_hit(range_m: float, R_wb: np.ndarray, t_wb: np.ndarray,
              offset_body: np.ndarray, dir_body: np.ndarray) -> np.ndarray:
     """World point measured by a rangefinder reading."""
     return t_wb + R_wb @ (np.asarray(offset_body, float) + range_m * np.asarray(dir_body, float))
+
+
+def nearest_echo(points_sensor: np.ndarray, half_angle_rad: float,
+                 range_min: float, range_max: float) -> float:
+    """What an ultrasonic rangefinder reports: the distance to the nearest
+    surface inside its cone. points_sensor are ray hits in the sensor frame
+    with +x along the cone axis (a Gazebo lidar). Rays outside the cone, and
+    hits outside [range_min, range_max], don't count. inf = no echo."""
+    p = np.asarray(points_sensor, float).reshape(-1, 3)
+    p = p[np.isfinite(p).all(axis=1)]
+    r = np.linalg.norm(p, axis=1)
+    keep = (r >= range_min) & (r <= range_max)
+    keep &= p[:, 0] >= math.cos(half_angle_rad) * r
+    return float(r[keep].min()) if keep.any() else math.inf

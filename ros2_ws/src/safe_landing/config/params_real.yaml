@@ -1,0 +1,24 @@
+# Real drone (Raspberry Pi 5 + Pixhawk on ArduPilot): loaded after
+# params.yaml, only what differs from the simulation.
+safe_landing:
+  ros__parameters:
+    auto_takeoff: false           # the pilot takes off, flies there and switches to GUIDED
+    use_mission_point: false      # land near where the pilot handed over
+    # ArduPilot Copter mode names (the simulation runs PX4)
+    mode_offboard: "GUIDED"
+    mode_land: "LAND"
+    mode_rtl: "RTL"
+    camera_timeout_s: 1.0         # real frames arrive steadily, a gap means a fault
+    # The DYP-A01 sends its filtered value every 100-300 ms; allow two missed frames.
+    range_timeout_s: 0.8
+    # Measure these on the built drone (metres, body FLU: x forward, y left, z up)
+    camera_offset: [0.05, 0.0, -0.06]
+    range_down_offset: [0.0, 0.0, -0.06]
+
+range_driver:
+  ros__parameters:
+    port: "/dev/ttyAMA3"          # Pi 5 UART3 (GPIO 8 TX / 9 RX), enable with dtoverlay=uart3-pi5
+    baud: 9600
+    frame_id: "range_down"
+    field_of_view_deg: 40.0       # only informs the flight controller; measure on the bench
+    fcu_topic: "/mavros/distance_sensor/rangefinder_sub"

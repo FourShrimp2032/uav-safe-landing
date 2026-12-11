@@ -3,7 +3,7 @@
 <package format="3">
   <name>safe_landing</name>
   <version>0.1.0</version>
-  <description>"Look, then feel" autonomous safe landing: a downward camera picks open ground, two rangefinders check slope and bumps during descent.</description>
+  <description>"Look, then feel" autonomous safe landing: a downward camera picks open ground, a downward ultrasonic rangefinder checks that the ground echo stays steady during descent.</description>
   <maintainer email="ivan.antonenko@outlook.com">Ivan</maintainer>
   <license>MIT</license>
 
@@ -19,6 +19,10 @@
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-opencv</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>mavros_extras</exec_depend>  <!-- distance_sensor plugin: rangefinder -> flight controller -->
+  <!-- real drone only (range_driver, real.launch.py) -->
+  <exec_depend>python3-serial</exec_depend>
+  <exec_depend>camera_ros</exec_depend>
 
   <test_depend>python3-pytest</test_depend>
 

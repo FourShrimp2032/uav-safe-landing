@@ -24,6 +24,8 @@ setup(
     entry_points={
         "console_scripts": [
             "landing_node = safe_landing.landing_node:main",
+            "sonar_sim = safe_landing.sonar_sim:main",
+            "range_driver = safe_landing.range_driver:main",
         ],
     },
 )

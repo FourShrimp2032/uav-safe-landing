@@ -53,3 +53,18 @@ def test_tilted_beam_hits_ahead():
                  np.zeros(3), d)
     assert abs(p[2]) < 1e-9
     assert abs(p[0] - 3.0 * math.tan(math.radians(15))) < 1e-9
+
+
+def test_nearest_echo_keeps_rays_inside_the_cone():
+    from safe_landing.geometry import nearest_echo
+    # Sensor frame: +x along the cone axis (down).
+    pts = np.array([
+        [3.0, 0.0, 0.0],                                   # ground straight below
+        [2.0, 2.0, 0.0],                                   # 45 deg off: outside a 40 deg cone
+        [2.5, 0.5, 0.0],                                   # 11 deg off, nearer: the echo
+        [0.1, 0.0, 0.0],                                   # in the blind zone
+        [np.inf, np.inf, np.inf],                          # ray that hit nothing
+    ])
+    r = nearest_echo(pts, math.radians(20), 0.28, 7.5)
+    assert abs(r - math.hypot(2.5, 0.5)) < 1e-9
+    assert nearest_echo(pts[[1, 3, 4]], math.radians(20), 0.28, 7.5) == math.inf

@@ -8,14 +8,17 @@
 LOOK     camera picks open spots near the mission centre (look.py)
 MOVE     fly over the best one at look altitude
 CONFIRM  look again from straight above; skip the spot if it no longer looks clear
-DESCEND  go down while turning; rangefinder points check slope and bumps (feel.py);
-         the camera keeps watching for moving objects (motion.py)
-LAND     PX4 AUTO.LAND does the touchdown
+DESCEND  go down over the spot; the downward ultrasonic rangefinder checks that
+         the ground echo stays steady (feel.py); the camera keeps watching for
+         moving objects (motion.py)
+LAND     the flight controller's land mode does the touchdown
 GO_AROUND  climb back, mark the spot as bad, look again
 
-Talks to PX4 through MAVROS: position setpoints in OFFBOARD mode, and
-set_mode for AUTO.LAND / AUTO.RTL. Every decision is logged to CSV at
-10 Hz and a result JSON is written when the run ends.
+Talks to the flight controller through MAVROS: position setpoints in the
+offboard mode, and set_mode for land / RTL. The mode names are parameters:
+PX4 (simulation) uses OFFBOARD, AUTO.LAND, AUTO.RTL; ArduPilot (the real
+drone) uses GUIDED, LAND, RTL. Every decision is logged to CSV at 10 Hz and
+a result JSON is written when the run ends.
 """
 from __future__ import annotations
 
@@ -79,19 +82,21 @@ class SafeLandingNode(Node):
         # so results can be checked against the world's ground truth.
         self.origin_world = np.array([d("spawn_x", 0.0).value, d("spawn_y", 0.0).value])
         self.look_alt = d("look_altitude_m", 10.0).value
-        self.feel_start_agl = d("feel_start_agl_m", 5.0).value
+        self.feel_start_agl = d("feel_start_agl_m", 3.0).value
         self.final_agl = d("final_agl_m", 1.5).value
         self.land_commit_agl = d("land_commit_agl_m", 0.7).value
         self.v_fast = d("descent_speed_fast", 1.0).value
-        self.v_slow = d("descent_speed_slow", 0.4).value
-        self.yaw_rate = math.radians(d("yaw_rate_deg_s", 45.0).value)
+        self.v_slow = d("descent_speed_slow", 0.3).value
         self.max_attempts = d("max_attempts", 3).value
         self.max_looks = d("max_looks", 8).value
         self.final_hold_timeout = d("final_hold_timeout_s", 10.0).value
         self.moving_buffer = d("moving_buffer_m", 1.5).value
         self.static_margin = d("static_margin_m", 0.5).value
-        self.slope_block_radius = d("slope_block_radius_m", 4.0).value
         self.log_dir = os.path.expanduser(d("log_dir", "~/landing_logs").value)
+        # flight controller modes (PX4 defaults; ArduPilot: GUIDED, LAND, RTL)
+        self.mode_offboard = d("mode_offboard", "OFFBOARD").value
+        self.mode_land = d("mode_land", "AUTO.LAND").value
+        self.mode_rtl = d("mode_rtl", "AUTO.RTL").value
         # camera
         w = d("camera_width", 1280).value
         h = d("camera_height", 720).value
@@ -100,11 +105,9 @@ class SafeLandingNode(Node):
                           offset_body=d("camera_offset", [0.05, 0.0, -0.06]).value)
         self.camera_timeout = d("camera_timeout_s", 5.0).value
         self.takeoff_timeout = d("takeoff_timeout_s", 180.0).value
-        # rangefinders
-        self.down_offset = np.array(d("range_down_offset", [-0.03, 0.0, -0.06]).value)
-        self.tilt_offset = np.array(d("range_tilt_offset", [0.0, 0.0, -0.06]).value)
+        # downward ultrasonic rangefinder
+        self.down_offset = np.array(d("range_down_offset", [0.0, 0.0, -0.06]).value)
         self.down_dir = beam_direction(0.0)
-        self.tilt_dir = beam_direction(d("range_tilt_deg", 15.0).value)
         self.range_timeout = d("range_timeout_s", 0.5).value
 
         self.look_params = LookParams(
@@ -113,11 +116,10 @@ class SafeLandingNode(Node):
             edge_threshold=d("look_edge_threshold", 6.0).value,
             bad_cell_fraction=d("look_bad_cell_fraction", 0.10).value)
         self.feel_params = FeelParams(
-            check_radius_m=d("feel_check_radius_m", 1.3).value,
-            bump_radius_m=self.look_params.required_radius_m,
-            max_slope_deg=d("max_slope_deg", 10.0).value,
-            bump_threshold_m=d("bump_threshold_m", 0.12).value,
-            min_points=d("feel_min_points", 80).value)
+            min_readings=d("feel_min_readings", 30).value,
+            max_dropout_fraction=d("feel_max_dropout_fraction", 0.3).value,
+            step_threshold_m=d("bump_threshold_m", 0.12).value,
+            max_noise_m=d("feel_max_noise_m", 0.05).value)
         self.R = self.look_params.required_radius_m
 
         self.bridge = CvBridge()
@@ -132,7 +134,6 @@ class SafeLandingNode(Node):
         self.ground_z = 0.0
         self.down_hit = None
         self.last_down = -1e9
-        self.last_tilt = -1e9
         self.img = None
         self.img_t = -1e9
         self.img_pose = None
@@ -145,13 +146,11 @@ class SafeLandingNode(Node):
         self.state = S.WAIT_FCU
         self.state_t = self.now()
         self.offboard_seen = False
-        self.offboard_grace_until = -1e9   # switching back to OFFBOARD after an aborted landing
+        self.offboard_grace_until = -1e9   # switching back to the offboard mode after an aborted landing
         self.last_req = -1e9
         self.queue: list[np.ndarray] = []
         self.target = None
         self.bad_spots: list[tuple[float, float, float]] = []
-        # (x, y, ux, uy): spot rejected for slope and the uphill direction there
-        self.slope_hints: list[tuple[float, float, float, float]] = []
         self.feel: GroundFeel | None = None
         self.feel_result = None
         self.attempts = 0
@@ -175,8 +174,6 @@ class SafeLandingNode(Node):
                                  qos_profile_sensor_data)
         self.create_subscription(LaserScan, "/landing/range_down/scan", self.on_down,
                                  qos_profile_sensor_data)
-        self.create_subscription(LaserScan, "/landing/range_tilt/scan", self.on_tilt,
-                                 qos_profile_sensor_data)
         self.sp_pub = self.create_publisher(PoseStamped, "/mavros/setpoint_position/local", 10)
         self.status_pub = self.create_publisher(String, "/landing/status", 10)
         self.debug_pub = self.create_publisher(Image, "/landing/debug/look", 2)
@@ -190,7 +187,7 @@ class SafeLandingNode(Node):
         self.csv_file = open(os.path.join(self.log_dir, f"{self.run_id}_log.csv"), "w", newline="")
         self.csv = csv.writer(self.csv_file)
         self.csv.writerow(["t", "state", "x", "y", "z", "yaw", "agl", "target_x", "target_y",
-                           "feel_points", "feel_sectors", "slope_deg", "bumps", "moving",
+                           "feel_readings", "feel_dropouts", "echo_noise_m", "steps", "moving",
                            "camera_ok", "ranges_ok", "mode", "armed"])
         self.dt = 0.05
         self.create_timer(self.dt, self.step)
@@ -224,8 +221,7 @@ class SafeLandingNode(Node):
         return self.img is not None and self.now() - self.img_t < self.camera_timeout
 
     def ranges_ok(self) -> bool:
-        n = self.now()
-        return n - self.last_down < self.range_timeout and n - self.last_tilt < self.range_timeout
+        return self.now() - self.last_down < self.range_timeout
 
     def hdist(self, xy) -> float:
         return float(np.hypot(self.t_wb[0] - xy[0], self.t_wb[1] - xy[1]))
@@ -255,38 +251,33 @@ class SafeLandingNode(Node):
             self.home_z = p.z
             self.ground_z = p.z
 
-    def _range(self, msg: LaserScan):
-        if not msg.ranges:
-            return None
-        r = msg.ranges[0]
-        if not math.isfinite(r) or r < msg.range_min or r > msg.range_max:
-            return None
-        return r
+    @staticmethod
+    def _range(msg: LaserScan):
+        """The nearest usable range in the message (an ultrasonic sensor
+        reports its first echo), or None if there is no echo."""
+        rs = [r for r in msg.ranges if math.isfinite(r) and msg.range_min <= r <= msg.range_max]
+        return min(rs) if rs else None
 
     def on_down(self, msg: LaserScan) -> None:
         self.last_down = self.now()
         r = self._range(msg)
         if r is None or self.t_wb is None:
             self.down_hit = None
+            if self.feeling():
+                self.feel.add_dropout()
             return
+        # The cone's nearest echo is taken as straight below the sensor.
         self.down_hit = beam_hit(r, self.R_wb, self.t_wb, self.down_offset, self.down_dir)
         self.ground_z = 0.9 * self.ground_z + 0.1 * float(self.down_hit[2])
         if self.feeling():
-            self.feel.add_point(*self.down_hit)
+            self.feel.add_point(self.now(), *self.down_hit)
 
     def feeling(self) -> bool:
-        """Collect ground points only in the slow, turning part of the descent.
-        Points from higher up span a long stretch of time, and any drift in
-        the height estimate over it would look like bumps."""
+        """Collect readings only in the slow part of the descent. Readings
+        from higher up span a long stretch of time, and any drift in the
+        height estimate over it would look like a step."""
         return (self.feel is not None and self.state == S.DESCEND
                 and self.agl() < self.feel_start_agl + 0.5)
-
-    def on_tilt(self, msg: LaserScan) -> None:
-        self.last_tilt = self.now()
-        r = self._range(msg)
-        if r is None or self.t_wb is None or not self.feeling():
-            return
-        self.feel.add_point(*beam_hit(r, self.R_wb, self.t_wb, self.tilt_offset, self.tilt_dir))
 
     def on_image(self, msg: Image) -> None:
         if self.t_wb is None:
@@ -347,21 +338,21 @@ class SafeLandingNode(Node):
         self.tick += 1
         if self.t_wb is not None and self.sp is None:
             self.sp = [*self.t_wb, self.yaw()]
-        if (self.offboard_seen and self.state in OFFBOARD_STATES and self.fcu.mode != "OFFBOARD"
-                and self.now() > self.offboard_grace_until):
+        if (self.offboard_seen and self.state in OFFBOARD_STATES
+                and self.fcu.mode != self.mode_offboard and self.now() > self.offboard_grace_until):
             self.goto(S.DONE, f"pilot took over (mode {self.fcu.mode})")
             self.finish("pilot_override")
         handler = getattr(self, f"st_{self.state.value.lower()}")
         handler()
-        if self.fcu.mode == "OFFBOARD":
+        if self.fcu.mode == self.mode_offboard:
             self.offboard_seen = True
         self.publish_setpoint()
         if self.tick % 2 == 0:
             self.log_row()
 
     def publish_setpoint(self) -> None:
-        # Keep streaming during LAND too, so PX4 accepts OFFBOARD at once if
-        # the landing has to be aborted.
+        # Keep streaming during LAND too, so the flight controller accepts the
+        # offboard mode at once if the landing has to be aborted.
         if self.sp is None or self.state in (S.RTL, S.DONE):
             return
         msg = PoseStamped()
@@ -390,18 +381,19 @@ class SafeLandingNode(Node):
             return
         if self.in_state() < 2.0:
             return
-        if self.fcu.mode != "OFFBOARD":
-            self.request_mode("OFFBOARD")
+        if self.fcu.mode != self.mode_offboard:
+            self.request_mode(self.mode_offboard)
         elif not self.fcu.armed:
             self.request_arm()
         elif abs(self.t_wb[2] - self.sp[2]) < 0.7:
             self.goto(S.GOTO_MISSION, f"at {self.look_alt:.0f} m")
 
     def st_wait_offboard(self) -> None:
-        # Real drone: the pilot flies there and flips to OFFBOARD. Until then
-        # keep the setpoint on the current position so the switch is smooth.
+        # Real drone: the pilot flies there and flips to the offboard mode
+        # (GUIDED on ArduPilot). Until then keep the setpoint on the current
+        # position so the switch is smooth.
         self.sp = [*self.t_wb, self.yaw()]
-        if self.fcu.mode == "OFFBOARD" and self.fcu.armed:
+        if self.fcu.mode == self.mode_offboard and self.fcu.armed:
             self.home_z = self.t_wb[2] - self.look_alt  # assume we're at look altitude
             self.ground_z = self.home_z
             if not self.use_mission:
@@ -424,7 +416,7 @@ class SafeLandingNode(Node):
             if "camera" not in self.degraded:
                 self.degraded.append("camera")
             self.queue = [self.t_wb[:2].copy()]
-            self.next_target("DEGRADED: no camera, checking the spot below with rangefinders only")
+            self.next_target("DEGRADED: no camera, checking the spot below with the rangefinder only")
             return
         if self.img_t < self.state_t + 1.0:
             return  # wait for a frame taken after settling
@@ -455,15 +447,9 @@ class SafeLandingNode(Node):
             uv = self.cam.ground_to_pixel(x, y, self.ground_z, R_wb, t_wb)
             if uv is not None:
                 blocked.append((uv[0], uv[1], r / gsd))
-        sides = []
-        for (x, y, ux, uy) in self.slope_hints:
-            a = self.cam.ground_to_pixel(x, y, self.ground_z, R_wb, t_wb)
-            b = self.cam.ground_to_pixel(x + ux, y + uy, self.ground_z, R_wb, t_wb)
-            if a is not None and b is not None:
-                sides.append((a[0], a[1], b[0] - a[0], b[1] - a[1]))
         center = self.cam.ground_to_pixel(self.mission_xy[0], self.mission_xy[1], self.ground_z,
                                           R_wb, t_wb)
-        return find_spots(self.img, gsd, center, blocked, self.look_params, sides), gsd
+        return find_spots(self.img, gsd, center, blocked, self.look_params), gsd
 
     def recent_moving(self, extra: float):
         if self.now() - self.moving_t > 2.0:
@@ -509,10 +495,10 @@ class SafeLandingNode(Node):
         self.motion.reset()
         params = self.feel_params
         if not self.camera_ok() and self.home_z is not None:
-            # Blind: the rangefinders can't tell a flat roof from the ground,
+            # Blind: the rangefinder can't tell a flat roof from the ground,
             # but its height above where we took off gives it away.
             params = dataclasses.replace(params, takeoff_ground_z=self.home_z)
-        self.feel = GroundFeel(self.target, params)
+        self.feel = GroundFeel(params)
         self.feel_result = None
         self.hold_t = None
         self.goto(S.DESCEND, why)
@@ -520,7 +506,7 @@ class SafeLandingNode(Node):
     def st_descend(self) -> None:
         agl = self.agl()
         x, y, z, yaw = self.sp
-        # FR-11: lost rangefinders while relying on them -> abort
+        # FR-11: lost the rangefinder while relying on it -> abort
         if agl < self.feel_start_agl + 1.0 and not self.ranges_ok():
             if "rangefinder" not in self.degraded:
                 self.degraded.append("rangefinder")
@@ -543,33 +529,24 @@ class SafeLandingNode(Node):
             v = self.v_fast if agl > self.feel_start_agl + 0.5 else self.v_slow
             z = max(z - v * self.dt, self.t_wb[2] - 1.0)
         elif fr is not None and fr.safe:
-            self.goto(S.LAND, f"ground OK: slope {fr.slope_deg:.1f} deg, {fr.n_points} points")
+            self.goto(S.LAND, f"ground OK: {fr.n_readings} readings, echo scatter "
+                                      f"{fr.noise_m * 100:.1f} cm")
             return
         else:
             self.hold_t = self.hold_t or self.now()
             if self.now() - self.hold_t > self.final_hold_timeout:
                 self.go_around("ground check never completed")
                 return
-        if agl < self.feel_start_agl + 0.5:
-            yaw = yaw + self.yaw_rate * self.dt
         self.sp = [self.target[0], self.target[1], z, yaw]
 
     def go_around(self, why: str) -> None:
-        radius = self.slope_block_radius if why.startswith("slope") else self.R + 0.5
-        self.bad_spots.append((self.target[0], self.target[1], radius))
-        fr = self.feel_result
-        if why.startswith("slope") and fr is not None and math.hypot(*fr.uphill) > 1e-3:
-            # Flat ground is more likely downhill (the foot of a hill, a valley
-            # floor), so stop looking on the uphill side of this spot.
-            n = math.hypot(*fr.uphill)
-            self.slope_hints.append((self.target[0], self.target[1],
-                                     fr.uphill[0] / n, fr.uphill[1] / n))
+        self.bad_spots.append((self.target[0], self.target[1], self.R + 0.5))
         self.attempts += 1
         self.feel = None
         self.goto(S.GO_AROUND, f"FR-10: {why}")
 
     def st_go_around(self) -> None:
-        self.request_mode("OFFBOARD")   # no-op unless coming back from an aborted LAND
+        self.request_mode(self.mode_offboard)   # no-op unless coming back from an aborted LAND
         self.sp = [self.t_wb[0], self.t_wb[1], self.ground_z + self.look_alt, self.sp[3]]
         if abs(self.t_wb[2] - self.sp[2]) < 0.7:
             if self.attempts >= self.max_attempts:
@@ -586,13 +563,13 @@ class SafeLandingNode(Node):
                     self.last_req = -1e9
                     self.go_around(f"moving object at ({mx:.1f}, {my:.1f}) during landing")
                     return
-        self.request_mode("AUTO.LAND")
+        self.request_mode(self.mode_land)
         if self.landed_state == LANDED_STATE_ON_GROUND and self.in_state() > 2.0:
             self.goto(S.DONE, "touchdown")
             self.finish("landed")
 
     def st_rtl(self) -> None:
-        self.request_mode("AUTO.RTL")
+        self.request_mode(self.mode_rtl)
         if self.landed_state == LANDED_STATE_ON_GROUND and self.in_state() > 5.0:
             self.goto(S.DONE, "back home")
             self.finish("rtl")
@@ -623,11 +600,10 @@ class SafeLandingNode(Node):
             "look_compute_s": self.look_times,
             "degraded": self.degraded,
             "feel": None if fr is None else {
-                "points": fr.n_points, "sectors": fr.sectors_covered,
-                "slope_deg": round(fr.slope_deg, 2), "bumps": fr.bump_points,
-                "max_residual_m": round(fr.max_residual_m, 3)},
+                "readings": fr.n_readings, "dropouts": fr.n_dropouts,
+                "echo_noise_m": None if math.isnan(fr.noise_m) else round(fr.noise_m, 3),
+                "steps": fr.step_readings, "reason": fr.reason},
             "bad_spots": self.bad_spots,
-            "slope_hints": self.slope_hints,
             "events": self.events,
             "sim_time_s": round(self.now(), 1),
             "wall_time_s": round(time.time() - self.start_wall, 1),
@@ -645,8 +621,8 @@ class SafeLandingNode(Node):
         tgt = self.target if self.target is not None else (float("nan"), float("nan"))
         row = [f"{self.now():.2f}", self.state.value, *(f"{v:.3f}" for v in self.t_wb),
                f"{self.yaw():.3f}", f"{self.agl():.2f}", f"{tgt[0]:.2f}", f"{tgt[1]:.2f}",
-               fr.n_points if fr else "", fr.sectors_covered if fr else "",
-               f"{fr.slope_deg:.2f}" if fr else "", fr.bump_points if fr else "",
+               fr.n_readings if fr else "", fr.n_dropouts if fr else "",
+               f"{fr.noise_m:.3f}" if fr else "", fr.step_readings if fr else "",
                len(self.moving_world), int(self.camera_ok()), int(self.ranges_ok()),
                self.fcu.mode, int(self.fcu.armed)]
         self.csv.writerow(row)

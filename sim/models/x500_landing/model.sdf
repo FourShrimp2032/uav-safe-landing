@@ -8,9 +8,8 @@
   the image is the drone's forward direction and image-right is the drone's
   right. safe_landing/geometry.py assumes exactly this mounting.
 
-  The tilted rangefinder is pitched by 90 - 15 = 75 deg (1.3090 rad), so its
-  beam points down and 15 deg forward. Change TILT here and in
-  config/params.yaml together.
+  The ultrasonic rangefinder is pitched the same way, so its cone axis
+  points straight down.
 -->
 <sdf version="1.9">
   <model name="x500_landing">
@@ -51,59 +50,44 @@
         </camera>
       </sensor>
 
-      <!-- TF-Luna style single-point rangefinder, straight down. -->
+      <!-- DYP-A01 ultrasonic rangefinder, straight down under the centre
+           of the frame. Gazebo has no ultrasonic sensor, so a gpu_lidar
+           casts a 9 x 9 grid of rays over the sonar's cone. sonar_sim keeps
+           the rays inside a 40 deg cone and publishes the nearest hit, the
+           way the real sensor reports its first echo. The grid spans
+           +-22 deg so its outer rays reach the cone's edge; the corners
+           outside the cone are dropped. CONE in config/params.yaml
+           (sonar_sim.cone_deg) must stay at or below 44 deg.
+           10 Hz, 28 cm blind zone and 7.5 m range as in the datasheet. -->
       <sensor name="range_down" type="gpu_lidar">
-        <pose>-0.03 0 0 0 1.5708 0</pose>
+        <pose>0 0 0 0 1.5708 0</pose>
         <always_on>1</always_on>
-        <update_rate>50</update_rate>
-        <topic>/landing/range_down/scan</topic>
+        <update_rate>10</update_rate>
+        <topic>/landing/sonar</topic>
         <lidar>
           <scan>
             <horizontal>
-              <samples>1</samples>
+              <samples>9</samples>
               <resolution>1</resolution>
-              <min_angle>0</min_angle>
-              <max_angle>0</max_angle>
+              <min_angle>-0.3840</min_angle>
+              <max_angle>0.3840</max_angle>
             </horizontal>
+            <vertical>
+              <samples>9</samples>
+              <resolution>1</resolution>
+              <min_angle>-0.3840</min_angle>
+              <max_angle>0.3840</max_angle>
+            </vertical>
           </scan>
           <range>
-            <min>0.3</min>
-            <max>12.0</max>
-            <resolution>0.01</resolution>
+            <min>0.28</min>
+            <max>7.5</max>
+            <resolution>0.001</resolution>
           </range>
           <noise>
             <type>gaussian</type>
             <mean>0</mean>
-            <stddev>0.02</stddev>
-          </noise>
-        </lidar>
-      </sensor>
-
-      <!-- Same rangefinder, tilted 15 deg forward. The drone yaws while it
-           descends, so this beam draws a spiral over the landing spot. -->
-      <sensor name="range_tilt" type="gpu_lidar">
-        <pose>0.0 0 0 0 1.3090 0</pose>
-        <always_on>1</always_on>
-        <update_rate>50</update_rate>
-        <topic>/landing/range_tilt/scan</topic>
-        <lidar>
-          <scan>
-            <horizontal>
-              <samples>1</samples>
-              <resolution>1</resolution>
-              <min_angle>0</min_angle>
-              <max_angle>0</max_angle>
-            </horizontal>
-          </scan>
-          <range>
-            <min>0.3</min>
-            <max>12.0</max>
-            <resolution>0.01</resolution>
-          </range>
-          <noise>
-            <type>gaussian</type>
-            <mean>0</mean>
-            <stddev>0.02</stddev>
+            <stddev>0.01</stddev>
           </noise>
         </lidar>
       </sensor>

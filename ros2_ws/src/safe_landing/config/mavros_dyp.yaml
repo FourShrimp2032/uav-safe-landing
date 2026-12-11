@@ -1,0 +1,16 @@
+# MAVROS on the real drone, on top of MAVROS's own apm_config.yaml:
+# the distance_sensor plugin takes the DYP-A01 readings that range_driver
+# publishes on /mavros/distance_sensor/rangefinder_sub and sends them to
+# ArduPilot as DISTANCE_SENSOR messages.
+#
+# ArduPilot side: RNGFND1_TYPE = 10 (MAVLink), RNGFND1_ORIENT = 25 (down).
+# `id` is the DISTANCE_SENSOR sensor id; ArduPilot's MAVLink rangefinder
+# takes any id, but keep it fixed so logs are easy to read.
+/**/distance_sensor:
+  ros__parameters:
+    config: |
+      rangefinder_sub:
+        subscriber: true
+        id: 1
+        orientation: PITCH_270
+        covariance: 1

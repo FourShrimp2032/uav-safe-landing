@@ -4,8 +4,9 @@ Start PX4 + Gazebo first (scripts/run_sim.sh does both), then:
 
     ros2 launch safe_landing sim.launch.py world:=c1_field
 
-Starts the Gazebo->ROS bridge, MAVROS (connected to PX4 SITL), the landing
-node and a rosbag recording of everything except raw camera frames.
+Starts the Gazebo->ROS bridge, sonar_sim (the ultrasonic rangefinder),
+MAVROS (connected to PX4 SITL), the landing node and a rosbag recording of
+everything except raw camera frames.
 """
 import os
 import time
@@ -43,6 +44,9 @@ def setup(context):
         Node(package="ros_gz_bridge", executable="parameter_bridge", name="gz_bridge",
              parameters=[{"config_file": os.path.join(share, "config", "bridge.yaml")}],
              output="screen"),
+        Node(package="safe_landing", executable="sonar_sim", name="sonar_sim",
+             parameters=[os.path.join(share, "config", "params.yaml"), {"use_sim_time": True}],
+             output="screen"),
         IncludeLaunchDescription(
             AnyLaunchDescriptionSource(
                 os.path.join(get_package_share_directory("mavros"), "launch", "px4.launch")),
@@ -61,7 +65,7 @@ def setup(context):
             "ros2", "bag", "record", "-o", bag,
             "/mavros/state", "/mavros/extended_state", "/mavros/local_position/pose",
             "/mavros/setpoint_position/local", "/landing/status",
-            "/landing/range_down/scan", "/landing/range_tilt/scan",
+            "/landing/range_down/scan",
             "/landing/debug/look", "/landing/debug/feel_points"], output="log"))
     return actions
 
