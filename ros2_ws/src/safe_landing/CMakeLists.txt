@@ -69,6 +69,21 @@ if(BUILD_TESTING)
     add_executable(test_ultrasonic test/test_ultrasonic.cpp)
     target_link_libraries(test_ultrasonic safe_landing_algorithms)
     add_test(NAME ultrasonic COMMAND test_ultrasonic)
+
+    # The real landing_node.cpp in closed loop with a simulated ArduCopter, rangefinder,
+    # camera over the hall floor, radio, ground station and pilot. No ROS in this one:
+    # test/node_sim/fake_ros stands in for rclcpp and the messages. colcon test runs a
+    # quick subset; all of it: build/safe_landing/test_node_sim --fuzz 300
+    add_executable(test_node_sim test/node_sim/node_sim.cpp)
+    target_include_directories(test_node_sim BEFORE PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/node_sim/fake_ros)
+    target_link_libraries(test_node_sim safe_landing_algorithms ${OpenCV_LIBRARIES})
+    target_compile_options(test_node_sim PRIVATE -Wno-subobject-linkage)
+    target_compile_definitions(test_node_sim PRIVATE
+        SAFE_LANDING_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/test/data"
+        SAFE_LANDING_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/config")
+    add_test(NAME node_sim COMMAND test_node_sim --quick)
+    set_tests_properties(node_sim PROPERTIES TIMEOUT 1200)
 endif()
 
 ament_package()

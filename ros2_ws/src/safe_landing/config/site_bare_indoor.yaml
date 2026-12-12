@@ -14,6 +14,8 @@ safe_landing:
     close_look_rock_texture_factor: 2.0   # the close look is more sensitive than the look from above
     feel_enabled: false             # one ultrasonic cannot do the slope/bump spiral
     failsafe_min_look_agl_m: 2.5    # link lost below this: LAND straight down, no looking
+    allow_rtl: false                # indoors RTL climbs into the ceiling: every fallback is LAND
+    never_climb: true               # a go-around looks again from where it is (or lands), never climbs
     # Camera: OV5647 (confirmed by libcamera on the Pi), run by camera_ros at 640 x 480:
     #   ros2 run camera_ros camera_node --ros-args -p width:=640 -p height:=480 \
     #     -r '~/image_raw:=/landing/camera/image'

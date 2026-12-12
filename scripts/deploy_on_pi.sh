@@ -75,7 +75,7 @@ if ! MAKEFLAGS=-j2 colcon build --packages-select safe_landing --parallel-worker
   echo "FAILED (build)"; exit 1
 fi
 
-echo "== tests (3-4 minutes on a Pi 5: the bare-ground suite runs ~1300 scenes) =="
+echo "== tests (5-8 minutes on a Pi 5: ~1300 bare-ground scenes and 8 closed-loop flights) =="
 colcon test --packages-select safe_landing >/dev/null 2>&1
 colcon test-result --verbose 2>&1 | tail -15
 TESTS_OK=$?

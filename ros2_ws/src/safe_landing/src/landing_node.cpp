@@ -207,6 +207,11 @@ private:
     void start_failsafe_plan(const std::string &why);
     void update_speed();
     void beep(bool on);
+    double cap_z(double z) const;
+    void send_mode(const std::string &mode, double now);
+    void set_ceiling(const std::string &why);
+    std::optional<cv::Point2d> search_viewpoint(const LookResult &result);
+    void note_below(const LookResult &result);
 
     // --- link-loss failsafe ---
     // The watchdog runs on its own callback group and thread, so camera and LOOK
@@ -337,6 +342,50 @@ private:
     std::optional<double> loiter_since_;
     double brake_wanted_since_ = -1e9;
     std::string failsafe_why_;
+    // Never climb above the height the algorithm took over at (pilot hand-over or link
+    // loss). Every setpoint is clamped to this. Unset until the algorithm takes over.
+    std::optional<double> z_cap_;
+    // The same, measured by the rangefinder: if it reads higher above the floor than at the
+    // take-over for 5 readings in a row (the height estimate drifted), the ceiling is
+    // lowered by that much. Readings more than 3 m off are taken as sensor faults.
+    std::optional<double> agl_cap_;
+    std::optional<double> range_cap_;
+    int range_excess_count_ = 0;
+    // Landing radius in use: the configured one, or the fallback after "no spot" in a failsafe.
+    double active_radius_ = 1.0;
+    double fallback_radius_ = 0.45;
+    // No spot in view: fly to another viewpoint at the same height (never higher), at most
+    // search_moves_ times, each at most search_step_m_, all within search_radius_m_ of
+    // where the search began. Then land on the most open floor seen.
+    int max_search_moves_ = 4;
+    double search_step_m_ = 1.0;
+    double search_radius_m_ = 2.0;
+    int search_moves_ = 0;
+    std::optional<cv::Point2d> search_origin_;
+    std::vector<cv::Point2d> visited_;
+    std::optional<cv::Point2d> best_below_;    // most open floor seen in any picture
+    double best_below_clearance_ = -1.0;
+    double here_below_clearance_ = -1.0;
+    bool land_after_goto_ = false;
+    // Rangefinder against the height estimate: the local z the body had on the floor (last
+    // time it was seen landed and disarmed) gives a second height. When the two disagree for
+    // 5 readings in a row (a stuck ultrasonic, say), the rangefinder is not used until they
+    // agree again for 5 readings.
+    std::optional<double> floor_z_;
+    bool range_trusted_ = true;
+    int range_disagree_ = 0;
+    int range_agree_ = 0;
+    bool other_failsafe_handled_ = false;
+    bool allow_rtl_ = true;            // false indoors: every fallback is LAND here
+    bool never_climb_ = false;         // go-around looks again from the current height
+    // The flight controller lands by itself on a lost link (FS_THR_ENABLE / FS_GCS_ENABLE
+    // = Land). With this on, the Pi takes that over: LOITER to a stop, then the search.
+    // Not after a failsafe of another kind (battery, EKF, ...): then it follows the LAND.
+    bool take_over_fc_land_ = true;
+    std::vector<std::string> follow_fc_patterns_;
+    std::atomic<bool> fc_other_failsafe_{false};
+    bool first_request_sent_ = false;  // fast group only
+    bool follow_fc_land() const { return !take_over_fc_land_ || fc_other_failsafe_; }
     int sysid_gcs_ = 255;
     unsigned int joystick_msgid_ = 0;
     int ch_gcs_ = -1;
@@ -486,6 +535,7 @@ SafeLandingNode::SafeLandingNode()
             declare_parameter<double>("bare_cable_contrast", look_params_.bare_cable_contrast);
     }
     active_look_alt_ = look_alt_;
+    active_radius_ = look_params_.required_radius_m;
     if (autopilot_ == "ardupilot" && auto_takeoff_) {
         RCLCPP_WARN(get_logger(), "auto_takeoff needs PX4 offboard arming; ignored for ArduPilot");
         auto_takeoff_ = false;
@@ -504,6 +554,16 @@ SafeLandingNode::SafeLandingNode()
     stable_time_ = declare_parameter<double>("target_stable_s", 1.5);
     beep_enabled_ = declare_parameter<bool>("failsafe_beep", true);
     beep_aux_function_ = declare_parameter<int>("failsafe_beep_aux_function", 30);
+    allow_rtl_ = declare_parameter<bool>("allow_rtl", true);
+    never_climb_ = declare_parameter<bool>("never_climb", false);
+    fallback_radius_ = declare_parameter<double>("failsafe_fallback_radius_m", 0.45);
+    max_search_moves_ = declare_parameter<int>("search_moves", 4);
+    search_step_m_ = declare_parameter<double>("search_step_m", 1.0);
+    search_radius_m_ = declare_parameter<double>("search_radius_m", 2.0);
+    take_over_fc_land_ = declare_parameter<bool>("failsafe_take_over_fc_land", true);
+    follow_fc_patterns_ = declare_parameter<std::vector<std::string>>(
+        "failsafe_follow_fc_patterns",
+        {"Battery", "battery", "EKF", "Crash", "Vibration", "Fence", "Terrain"});
     sysid_gcs_ = declare_parameter<int>("failsafe_gcs_sysid", 255);
     double gcs_timeout = declare_parameter<double>("failsafe_gcs_timeout_s", 2.0);
     std::string joystick_topic = declare_parameter<std::string>("failsafe_joystick_topic", "");
@@ -630,8 +690,11 @@ double SafeLandingNode::agl() const {
     if (!position_) {
         return std::numeric_limits<double>::quiet_NaN();
     }
-    if (down_hit_ && now_seconds() - last_down_ < range_timeout_) {
+    if (range_trusted_ && down_hit_ && now_seconds() - last_down_ < range_timeout_) {
         return (*position_)[2] - (*down_hit_)[2];
+    }
+    if (floor_z_) {
+        return (*position_)[2] - *floor_z_;
     }
     return (*position_)[2] - ground_z_;
 }
@@ -724,6 +787,9 @@ void SafeLandingNode::on_pose(geometry_msgs::msg::PoseStamped::ConstSharedPtr me
         home_z_ = position.z;
         ground_z_ = position.z;
     }
+    if (!armed_ && landed_state_ == 1) {
+        floor_z_ = position.z;
+    }
 }
 
 void SafeLandingNode::on_down(sensor_msgs::msg::LaserScan::ConstSharedPtr message) {
@@ -734,7 +800,37 @@ void SafeLandingNode::on_down(sensor_msgs::msg::LaserScan::ConstSharedPtr messag
         return;
     }
     down_hit_ = beam_hit(*range, rotation_, *position_, down_offset_, down_direction_);
+    if (floor_z_) {
+        double by_range = (*position_)[2] - (*down_hit_)[2];
+        double by_estimate = (*position_)[2] - *floor_z_;
+        bool agree = std::abs(by_range - by_estimate) <= std::max(0.8, 0.25 * by_estimate);
+        range_disagree_ = agree ? 0 : range_disagree_ + 1;
+        range_agree_ = agree ? range_agree_ + 1 : 0;
+        if (range_trusted_ && range_disagree_ >= 5) {
+            range_trusted_ = false;
+            RCLCPP_WARN(get_logger(), "rangefinder says %.2f m, height estimate %.2f m: not using "
+                        "the rangefinder until they agree", by_range, by_estimate);
+        } else if (!range_trusted_ && range_agree_ >= 5) {
+            range_trusted_ = true;
+            RCLCPP_INFO(get_logger(), "rangefinder agrees with the height estimate again");
+        }
+    }
+    if (!range_trusted_) {
+        return;
+    }
     ground_z_ = 0.9 * ground_z_ + 0.1 * (*down_hit_)[2];
+    if (agl_cap_) {
+        double excess = ((*position_)[2] - (*down_hit_)[2]) - *agl_cap_;
+        range_excess_count_ = (excess > 0.15 && excess < 3.0) ? range_excess_count_ + 1 : 0;
+        if (range_excess_count_ >= 5) {
+            double cap = (*position_)[2] - excess;
+            if (!range_cap_ || cap < *range_cap_) {
+                range_cap_ = cap;
+                RCLCPP_WARN(get_logger(), "rangefinder: %.2f m higher above the floor than at the "
+                            "take-over: lowering the ceiling to %.2f m (local z)", excess, cap);
+            }
+        }
+    }
     if (feeling()) {
         feel_->add_point((*down_hit_)[0], (*down_hit_)[1], (*down_hit_)[2]);
     }
@@ -838,6 +934,15 @@ void SafeLandingNode::step() {
     if (failsafe_latched_ && !failsafe_engaged_) {
         engage_failsafe();
     }
+    // A failsafe of another kind (battery, EKF, ...) on the flight controller: its LAND
+    // wins, at once (its mode only shows with the next heartbeat).
+    if (fc_other_failsafe_ && failsafe_engaged_ && !other_failsafe_handled_ &&
+        state_ != State::Done) {
+        other_failsafe_handled_ = true;
+        if (state_ != State::ForcedLand) {
+            change_state(State::ForcedLand, "autopilot failsafe of another kind: following its LAND");
+        }
+    }
     if (position_ && !setpoint_) {
         setpoint_ = cv::Vec4d((*position_)[0], (*position_)[1], (*position_)[2], yaw());
     }
@@ -880,6 +985,7 @@ void SafeLandingNode::publish_setpoint() {
         state_ == State::Done) {
         return;
     }
+    (*setpoint_)[2] = cap_z((*setpoint_)[2]);   // last line of defence: never climb
     geometry_msgs::msg::PoseStamped message;
     message.header.stamp = get_clock()->now();
     message.header.frame_id = "map";
@@ -931,8 +1037,17 @@ void SafeLandingNode::wait_offboard() {
     }
     setpoint_ = cv::Vec4d((*position_)[0], (*position_)[1], (*position_)[2], yaw());
     if (fcu_.mode == modes_.guided && fcu_.armed) {
-        home_z_ = (*position_)[2] - look_alt_;
+        // Look from the height the pilot handed over at, never higher: measured by the
+        // rangefinder, or from the height estimate (see agl()); look altitude only if neither.
+        double height = agl();
+        if (!std::isfinite(height) || height < 0.3) {
+            height = look_alt_;
+        }
+        home_z_ = (*position_)[2] - height;
         ground_z_ = *home_z_;
+        active_look_alt_ = std::min(look_alt_, height);
+        set_ceiling("pilot handed over");
+        search_origin_ = cv::Point2d((*position_)[0], (*position_)[1]);
         if (!use_mission_) {
             mission_ = cv::Point2d((*position_)[0], (*position_)[1]);
         }
@@ -947,9 +1062,16 @@ void SafeLandingNode::goto_mission() {
     if (!use_mission_) {
         mission_ = cv::Point2d((*position_)[0], (*position_)[1]);
     }
-    setpoint_ = cv::Vec4d(mission_.x, mission_.y, ground_z_ + active_look_alt_, (*setpoint_)[3]);
+    setpoint_ = cv::Vec4d(mission_.x, mission_.y, cap_z(ground_z_ + active_look_alt_),
+                          (*setpoint_)[3]);
     if (horizontal_distance(mission_) < 0.5 &&
         std::abs((*position_)[2] - (*setpoint_)[2]) < 0.7) {
+        if (land_after_goto_) {
+            if (horizontal_distance(mission_) < 0.2) {
+                abort_to_fallback("over the most open floor seen");
+            }
+            return;
+        }
         change_state(State::Look, "over mission point");
     }
 }
@@ -992,11 +1114,59 @@ void SafeLandingNode::look() {
         }
     }
     publish_debug(&result);
+    note_below(result);
+    active_radius_ = look_params_.required_radius_m;
+    std::string relaxed;
+    if (queue_.empty() && (failsafe_latched_ || never_climb_) &&
+        fallback_radius_ < look_params_.required_radius_m) {
+        // No spot as wide as wanted. Landing straight down here may be on what was just
+        // rejected, so take the widest gap that still fits the drone.
+        LookParams narrow = look_params_;
+        narrow.required_radius_m = fallback_radius_;
+        LookResult second = run_look(&narrow);
+        for (const Candidate &candidate : second.candidates) {
+            auto point = camera_.pixel_to_ground(candidate.u, candidate.v,
+                                                  image_pose_->rotation,
+                                                  image_pose_->position, ground_z_);
+            if (point) {
+                queue_.push_back(*point);
+            }
+        }
+        if (!queue_.empty()) {
+            active_radius_ = fallback_radius_;
+            relaxed = " (narrower: " + fixed(fallback_radius_, 2) + " m radius)";
+        }
+    }
+    if (queue_.empty() && (failsafe_latched_ || never_climb_)) {
+        if (search_moves_ < max_search_moves_) {
+            if (auto viewpoint = search_viewpoint(result)) {
+                ++search_moves_;
+                visited_.emplace_back((*position_)[0], (*position_)[1]);
+                mission_ = *viewpoint;
+                use_mission_ = true;
+                change_state(State::GotoMission, "no spot in view: searching, move " +
+                             std::to_string(search_moves_) + " to (" + fixed(mission_.x, 1) +
+                             ", " + fixed(mission_.y, 1) + ")");
+                return;
+            }
+        }
+        // Nothing found. Land on the most open floor seen rather than on whatever is
+        // below now (the middle of the pool, say).
+        if (best_below_ && best_below_clearance_ > here_below_clearance_ + 0.05 &&
+            horizontal_distance(*best_below_) > 0.2) {
+            mission_ = *best_below_;
+            use_mission_ = true;
+            land_after_goto_ = true;
+            change_state(State::GotoMission, "no spot found: back to the most open floor seen (" +
+                         fixed(best_below_clearance_, 2) + " m clear) to land there");
+            return;
+        }
+    }
     if (queue_.empty()) {
         abort_to_fallback("FR-10: no safe zone in view");
         return;
     }
-    next_target(std::to_string(queue_.size()) + " candidates, picked in " +
+    next_target(std::to_string(queue_.size()) + " candidates" + relaxed + ", picked in " +
                 fixed(look_times_.back() * 1000.0, 0) + " ms");
 }
 
@@ -1056,7 +1226,8 @@ void SafeLandingNode::move() {
     if (!position_ || !target_ || !setpoint_) {
         return;
     }
-    setpoint_ = cv::Vec4d(target_->x, target_->y, ground_z_ + active_look_alt_, (*setpoint_)[3]);
+    setpoint_ = cv::Vec4d(target_->x, target_->y, cap_z(ground_z_ + active_look_alt_),
+                          (*setpoint_)[3]);
     // Over the spot and holding still (not drifting) before the confirm and the
     // descent, which then only moves vertically.
     if (horizontal_distance(*target_) < 0.4 && speed_ < stable_speed_) {
@@ -1088,12 +1259,17 @@ void SafeLandingNode::confirm() {
                                       image_pose_->rotation, image_pose_->position);
     double clearance = uv ? result.clearance_at(uv->x, uv->y) : 0.0;
     publish_debug(&result, {}, uv);
-    if (clearance >= 0.8 * look_params_.required_radius_m) {
+    if (clearance >= 0.8 * active_radius_) {
         start_descent("confirmed, clearance " + fixed(clearance, 2) + " m",
                       static_obstacles());
         return;
     }
     bad_spots_.push_back({target_->x, target_->y, look_params_.required_radius_m});
+    if (best_below_ && std::hypot(best_below_->x - target_->x, best_below_->y - target_->y) <
+                           look_params_.required_radius_m) {
+        best_below_.reset();
+        best_below_clearance_ = -1.0;
+    }
     if (!queue_.empty()) {
         next_target("spot no longer clear (" + fixed(clearance, 2) + " m), next candidate");
     } else {
@@ -1166,7 +1342,7 @@ void SafeLandingNode::descend() {
                                               image_pose_->rotation, image_pose_->position);
             double clearance = uv ? result.clearance_at(uv->x, uv->y) : 0.0;
             publish_debug(&result, {}, uv);
-            if (clearance < 0.8 * look_params_.required_radius_m) {
+            if (clearance < 0.8 * active_radius_) {
                 go_around("close look at " + fixed(height, 1) + " m: clearance only " +
                           fixed(clearance, 2) + " m");
                 return;
@@ -1210,6 +1386,10 @@ void SafeLandingNode::go_around(const std::string &why) {
     bool slope = why.rfind("slope", 0) == 0;
     double radius = slope ? slope_block_radius_ : look_params_.required_radius_m + 0.5;
     bad_spots_.push_back({target_->x, target_->y, radius});
+    if (best_below_ && std::hypot(best_below_->x - target_->x, best_below_->y - target_->y) < radius) {
+        best_below_.reset();   // the most open floor seen was this spot: forget it
+        best_below_clearance_ = -1.0;
+    }
     if (slope && feel_result_ && cv::norm(feel_result_->uphill) > 1e-3) {
         cv::Point2d uphill = feel_result_->uphill / cv::norm(feel_result_->uphill);
         slope_hints_.push_back({target_->x, target_->y, uphill.x, uphill.y});
@@ -1224,8 +1404,17 @@ void SafeLandingNode::go_around_state() {
         return;
     }
     request_mode(modes_.guided);
+    if (never_climb_) {
+        // No climbing back to look height: look again from here, or land if too low.
+        double height = agl();
+        if (!std::isfinite(height) || height < min_look_agl_) {
+            abort_to_fallback("go-around at " + fixed(height, 1) + " m, not climbing");
+            return;
+        }
+        active_look_alt_ = std::min(active_look_alt_, height);
+    }
     setpoint_ = cv::Vec4d((*position_)[0], (*position_)[1],
-                          ground_z_ + active_look_alt_, (*setpoint_)[3]);
+                          cap_z(ground_z_ + active_look_alt_), (*setpoint_)[3]);
     if (std::abs((*position_)[2] - (*setpoint_)[2]) < 0.7) {
         if (attempts_ >= max_attempts_) {
             abort_to_fallback(std::to_string(attempts_) + " failed attempts");
@@ -1254,7 +1443,7 @@ void SafeLandingNode::land() {
     request_mode(modes_.land);
     if (touched_down() && in_state() > 2.0) {
         change_state(State::Done, "touchdown");
-        finish("landed");
+        finish(failsafe_latched_ ? "failsafe_landed" : "landed");
     }
 }
 
@@ -1295,6 +1484,14 @@ void SafeLandingNode::on_statustext(mavros_msgs::msg::StatusText::ConstSharedPtr
     // Only while armed: a bench with no radio connected says it all the time.
     if (armed_ && statustext_is_failsafe(message->text, failsafe_patterns_, failsafe_ignore_)) {
         watchdog_->force_trip("autopilot reported: " + message->text, now_seconds());
+    }
+    // A failsafe of another kind (battery, EKF, ...): its LAND is not taken over.
+    if (armed_ && statustext_is_failsafe(message->text, follow_fc_patterns_, {})) {
+        if (!fc_other_failsafe_) {
+            RCLCPP_WARN(get_logger(), "autopilot: '%s': its LAND will be followed, not taken over",
+                        message->text.c_str());
+        }
+        fc_other_failsafe_ = true;
     }
 }
 
@@ -1348,16 +1545,19 @@ void SafeLandingNode::fast_tick() {
     if (beeping_ && !fcu.armed) {
         beep(false);   // down and disarmed
     }
-    if (control_engaged_ || !fcu.armed || fcu.mode == modes_.land) {
+    if (control_engaged_ || !fcu.armed || (fcu.mode == modes_.land && follow_fc_land())) {
         return;
     }
     if (now - fast_last_request_ < retry_period_) {
         return;
     }
     bool overdue = now - watchdog_->latched_at() > engage_deadline_;
-    const std::string &wanted =
-        overdue ? modes_.land : (brake_first_ ? modes_.loiter : modes_.guided);
-    if (fcu.mode == wanted) {
+    const std::string &wanted = (overdue || fc_other_failsafe_)
+                                    ? modes_.land
+                                    : (brake_first_ ? modes_.loiter : modes_.guided);
+    // The mode seen here comes with the 1 Hz heartbeat and may be a second old (the
+    // flight controller may already have switched to LAND): ask once regardless.
+    if (fcu.mode == wanted && first_request_sent_) {
         return;
     }
     std::lock_guard<std::mutex> lock(mode_mutex_);
@@ -1368,6 +1568,7 @@ void SafeLandingNode::fast_tick() {
     request->custom_mode = wanted;
     mode_client_->async_send_request(request);
     fast_last_request_ = now;
+    first_request_sent_ = true;
 }
 
 Phase SafeLandingNode::current_phase() const {
@@ -1403,7 +1604,7 @@ void SafeLandingNode::engage_failsafe() {
     if (state_ == State::Done) {
         result_written_ = false;   // pilot had taken over earlier; this run is not over
     }
-    if (fcu_.mode == modes_.land) {
+    if (fcu_.mode == modes_.land && follow_fc_land()) {
         change_state(State::ForcedLand, "LINK LOST (" + reason + "): autopilot already landing");
         control_engaged_ = true;
         return;
@@ -1417,6 +1618,7 @@ void SafeLandingNode::engage_failsafe() {
         if (position_) {
             setpoint_ = cv::Vec4d((*position_)[0], (*position_)[1], (*position_)[2], yaw());
         }
+        set_ceiling("link lost");
         change_state(State::Brake, failsafe_why_ + ": stopping in " + modes_.loiter + " first");
         control_engaged_ = true;
         return;
@@ -1475,6 +1677,10 @@ void SafeLandingNode::brake() {
 void SafeLandingNode::start_failsafe_plan(const std::string &why) {
     std::string reason = failsafe_why_;
     guided_wanted_since_ = now_seconds();
+    set_ceiling("search starts");
+    if (position_) {
+        search_origin_ = cv::Point2d((*position_)[0], (*position_)[1]);
+    }
     FailsafePlanInput input;
     input.position_known = position_.has_value();
     input.agl_m = agl();
@@ -1503,67 +1709,194 @@ void SafeLandingNode::start_failsafe_plan(const std::string &why) {
     }
 }
 
+void SafeLandingNode::send_mode(const std::string &mode, double now) {
+    std::lock_guard<std::mutex> lock(mode_mutex_);
+    if (!mode_client_->service_is_ready()) {
+        return;
+    }
+    auto request = std::make_shared<mavros_msgs::srv::SetMode::Request>();
+    request->custom_mode = mode;
+    mode_client_->async_send_request(request);
+    enforce_last_request_ = now;
+}
+
 void SafeLandingNode::enforce_failsafe_mode() {
     if (!failsafe_engaged_ || state_ == State::Done || !fcu_.armed) {
         return;
     }
     double now = now_seconds();
+    // The mode seen here comes with the 1 Hz heartbeat: a pilot who flips the mode switch
+    // (to RTL, say, which climbs) would get up to a second before it shows. So the wanted
+    // mode is asked for every retry_period_ even when it already looks right; asking for
+    // the mode the vehicle is in changes nothing.
+    std::string wanted;
     if (state_ == State::Brake) {
-        if (fcu_.mode == modes_.land) {
+        if (fcu_.mode == modes_.land && follow_fc_land()) {
             change_state(State::ForcedLand, "link lost and the vehicle is landing: following");
             return;
         }
         if (fcu_.mode == modes_.loiter) {
             brake_wanted_since_ = now;
-            return;
-        }
-        if (now - brake_wanted_since_ > guided_timeout_) {
+        } else if (now - brake_wanted_since_ > guided_timeout_) {
             change_state(State::ForcedLand, "link lost and " + modes_.loiter +
                          " was refused for " + fixed(now - brake_wanted_since_, 1) +
                          " s: landing here");
             return;
         }
-        if (now - enforce_last_request_ >= retry_period_) {
-            std::lock_guard<std::mutex> lock(mode_mutex_);
-            if (mode_client_->service_is_ready()) {
-                auto request = std::make_shared<mavros_msgs::srv::SetMode::Request>();
-                request->custom_mode = modes_.loiter;
-                mode_client_->async_send_request(request);
-                enforce_last_request_ = now;
-            }
+        wanted = modes_.loiter;
+    } else {
+        Phase phase = current_phase();
+        if (fcu_.mode == modes_.guided) {
+            guided_wanted_since_ = now;
         }
+        ModeDecision decision = enforce_mode(true, phase, fcu_.mode, modes_,
+                                             now - guided_wanted_since_, guided_timeout_);
+        switch (decision.kind) {
+            case ModeDecision::Kind::None:
+                wanted = phase == Phase::Algorithm ? modes_.guided : modes_.land;
+                break;
+            case ModeDecision::Kind::AcceptLand:
+                change_state(State::ForcedLand, "link lost and the vehicle is landing: following");
+                wanted = modes_.land;
+                break;
+            case ModeDecision::Kind::EscalateToLand:
+                change_state(State::ForcedLand, "link lost and " + modes_.guided +
+                             " was refused for " + fixed(now - guided_wanted_since_, 1) +
+                             " s: landing here");
+                wanted = modes_.land;
+                break;
+            case ModeDecision::Kind::Request:
+                wanted = decision.mode;
+                break;
+        }
+    }
+    if (now - enforce_last_request_ >= retry_period_) {
+        send_mode(wanted, now);
+    }
+}
+
+void SafeLandingNode::note_below(const LookResult &result) {
+    if (!image_pose_ || result.cell_bad.empty() || result.cell_px <= 0) {
         return;
     }
-    Phase phase = current_phase();
-    if (fcu_.mode == modes_.guided) {
-        guided_wanted_since_ = now;
+    // the floor straight below the drone when the picture was taken
+    auto uv = camera_.ground_to_pixel(image_pose_->position[0], image_pose_->position[1],
+                                      ground_z_, image_pose_->rotation, image_pose_->position);
+    if (!uv) {
+        return;
     }
-    ModeDecision decision = enforce_mode(true, phase, fcu_.mode, modes_,
-                                         now - guided_wanted_since_, guided_timeout_);
-    switch (decision.kind) {
-        case ModeDecision::Kind::None:
-            break;
-        case ModeDecision::Kind::AcceptLand:
-            change_state(State::ForcedLand, "link lost and the vehicle is landing: following");
-            break;
-        case ModeDecision::Kind::EscalateToLand:
-            change_state(State::ForcedLand, "link lost and " + modes_.guided + " was refused for " +
-                         fixed(now - guided_wanted_since_, 1) + " s: landing here");
-            [[fallthrough]];
-        case ModeDecision::Kind::Request: {
-            if (now - enforce_last_request_ < retry_period_) {
-                break;
+    here_below_clearance_ = result.clearance_at(uv->x, uv->y);
+    // and the most open cell of the whole picture
+    for (int row = 0; row < result.clearance_m.rows; ++row) {
+        for (int col = 0; col < result.clearance_m.cols; ++col) {
+            double clearance = result.clearance_m(row, col);
+            if (clearance <= best_below_clearance_) {
+                continue;
             }
-            std::lock_guard<std::mutex> lock(mode_mutex_);
-            if (!mode_client_->service_is_ready()) {
-                break;
+            auto point = camera_.pixel_to_ground((col + 0.5) * result.cell_px,
+                                                  (row + 0.5) * result.cell_px,
+                                                  image_pose_->rotation, image_pose_->position,
+                                                  ground_z_);
+            bool rejected = false;   // not where a closer look already found something
+            for (const WorldBlob &spot : bad_spots_) {
+                if (point && std::hypot(point->x - spot.x, point->y - spot.y) < spot.radius) {
+                    rejected = true;
+                }
             }
-            auto request = std::make_shared<mavros_msgs::srv::SetMode::Request>();
-            request->custom_mode = decision.mode;
-            mode_client_->async_send_request(request);
-            enforce_last_request_ = now;
-            break;
+            if (point && !rejected) {
+                best_below_clearance_ = clearance;
+                best_below_ = *point;
+            }
         }
+    }
+}
+
+std::optional<cv::Point2d> SafeLandingNode::search_viewpoint(const LookResult &result) {
+    if (!image_pose_ || !position_ || result.cell_bad.empty() || result.cell_px <= 0) {
+        return std::nullopt;
+    }
+    cv::Point2d here((*position_)[0], (*position_)[1]);
+    cv::Point2d origin = search_origin_.value_or(here);
+    // Toward the open floor in this picture: the mean of the cells that are clear,
+    // weighted by how clear. A wall or a pool at the edge of the picture pulls nothing.
+    cv::Point2d sum(0.0, 0.0);
+    double weight = 0.0;
+    for (int row = 0; row < result.cell_bad.rows; ++row) {
+        for (int col = 0; col < result.cell_bad.cols; ++col) {
+            if (result.cell_bad(row, col)) {
+                continue;
+            }
+            double w = 0.05 + result.clearance_m(row, col);
+            auto point = camera_.pixel_to_ground((col + 0.5) * result.cell_px,
+                                                  (row + 0.5) * result.cell_px,
+                                                  image_pose_->rotation, image_pose_->position,
+                                                  ground_z_);
+            if (point) {
+                sum += *point * w;
+                weight += w;
+            }
+        }
+    }
+    double view = 2.0 * std::max(agl(), 1.0) * 0.4;   // about half the picture's width
+    double step = std::clamp(view, 0.5, search_step_m_);
+    std::vector<cv::Point2d> directions;
+    if (weight > 0.0) {
+        cv::Point2d toward = sum / weight - here;
+        if (cv::norm(toward) > 0.15) {
+            directions.push_back(toward / cv::norm(toward));
+        }
+    }
+    // then a fixed pattern around the start of the search
+    for (int k = 0; k < 8; ++k) {
+        double angle = k * CV_PI / 4.0;
+        directions.emplace_back(std::cos(angle), std::sin(angle));
+    }
+    for (const cv::Point2d &direction : directions) {
+        cv::Point2d target = here + direction * step;
+        cv::Point2d from_origin = target - origin;
+        if (cv::norm(from_origin) > search_radius_m_) {
+            target = origin + from_origin * (search_radius_m_ / cv::norm(from_origin));
+        }
+        if (cv::norm(target - here) < 0.3) {
+            continue;
+        }
+        bool seen = false;
+        for (const cv::Point2d &point : visited_) {
+            if (cv::norm(point - target) < 0.5) {
+                seen = true;
+            }
+        }
+        if (!seen) {
+            return target;
+        }
+    }
+    return std::nullopt;
+}
+
+double SafeLandingNode::cap_z(double z) const {
+    if (z_cap_) {
+        z = std::min(z, *z_cap_);
+    }
+    if (range_cap_) {
+        z = std::min(z, *range_cap_);
+    }
+    return z;
+}
+
+void SafeLandingNode::set_ceiling(const std::string &why) {
+    if (!position_) {
+        return;
+    }
+    double here = (*position_)[2];
+    if (range_trusted_ && down_hit_ && now_seconds() - last_down_ < range_timeout_) {
+        double measured = here - (*down_hit_)[2];
+        if (!agl_cap_ || measured < *agl_cap_) {
+            agl_cap_ = measured;
+        }
+    }
+    if (!z_cap_ || here < *z_cap_) {
+        z_cap_ = here;
+        RCLCPP_INFO(get_logger(), "never above %.2f m (local z) from now: %s", here, why.c_str());
     }
 }
 
@@ -1585,6 +1918,9 @@ void SafeLandingNode::abort_to_fallback(const std::string &why) {
     if (failsafe_latched_) {
         // No RTL without a link: land where we are.
         change_state(State::ForcedLand, "LINK LOST: " + why);
+    } else if (!allow_rtl_) {
+        // Indoors RTL climbs to RTL_ALT, into the ceiling: land where we are.
+        change_state(State::ForcedLand, why + " (RTL off here: landing)");
     } else {
         change_state(State::Rtl, why);
     }

@@ -36,18 +36,33 @@ the real drone, a Raspberry Pi 5 with ArduPilot on a Stellar H7 V2.
 ### Link-loss failsafe
 
 The node watches the ground-station heartbeat (2 s), a joystick topic (1 s) and the autopilot's
-own "GCS Failsafe" / "Radio Failsafe" messages. On a loss while armed it **latches**, turns on
-the flight controller's buzzer (Lost Vehicle Sound, until disarm), switches to `LOITER` and waits
-until the drone has stopped (under 0.3 m/s, at most 8 s). From where it stopped it goes to
-`GUIDED`, looks and moves to the chosen spot, holds there until it is still (under 0.2 m/s for
-1.5 s) and then descends straight down: only height changes, no sideways moves or turning. Below 4 m (2.5 m indoors), or without a camera,
-it lands straight down. It never climbs and never returns home without a link. A reconnect is
-only logged; a pilot switching modes is overridden every 0.3 s. Only a disarm or a restart of
-the node ends it.
+own "GCS Failsafe" / "Radio Failsafe" messages. On a loss while armed it **latches**:
 
-The watchdog runs in its own callback group on a second executor thread, so camera and LOOK
-work cannot delay it. Details and the ArduPilot parameters:
-[docs/ARDUPILOT_FAILSAFE.md](docs/ARDUPILOT_FAILSAFE.md).
+1. The flight controller's buzzer goes on (Lost Vehicle Sound, until disarm).
+2. **Brake:** `LOITER` until the drone has stopped (under 0.3 m/s, at most 8 s). The flight
+   controller's own link-loss `LAND` is taken over for this; a battery or EKF failsafe's `LAND`
+   is followed instead.
+3. **Search** from where it stopped, in `GUIDED`, at that height: look, move over the chosen
+   spot, hold until it is still (under 0.2 m/s for 1.5 s), confirm, then descend **straight
+   down** (only the height changes). No spot as wide as `required_radius_m`: the widest gap that
+   still fits the drone. Nothing in view: up to 4 moves of up to 1 m (within 2 m) toward open
+   floor, then back over the most open floor seen to land there.
+4. Below 2.5 m above the floor (indoors), without a camera, without a height or without a
+   position estimate: `LAND` straight down.
+
+**It never climbs** once it has taken over (link loss, or the pilot's hand-over to `GUIDED`):
+every setpoint is clamped to the height at that moment, and lowered further if the rangefinder
+shows the height estimate drifting. A rangefinder that disagrees with the height estimate (stuck)
+is not used. Indoors a go-around looks again from where it is, and RTL is off. The wanted mode
+is asked for every 0.3 s, so a pilot flipping the mode switch (even to RTL) gets well under half
+a second. Only a disarm or a restart of the node ends it.
+
+The real drone climbed into the ceiling of the test hall on 12 December 2026 with the earlier
+version. Its flight log has not been read yet, so the exact cause is not confirmed. The
+closed-loop simulation in `test/node_sim` makes the old code climb into a ceiling the same way
+(the pilot's hand-over in `GUIDED` at 2.5 m asked for 4.6 m) and checks the rules above in every
+scenario: [docs/NODE_SIMULATION.md](docs/NODE_SIMULATION.md). Details and the ArduPilot
+parameters: [docs/ARDUPILOT_FAILSAFE.md](docs/ARDUPILOT_FAILSAFE.md).
 
 ## Hardware
 
@@ -176,6 +191,7 @@ colcon test --packages-select safe_landing && colcon test-result --verbose
 | `test_link_failsafe` | the latch (a reconnect does not clear it), disarmed/arming behaviour, mode enforcement against a pilot, the landing plan by height |
 | `test_ultrasonic` | the rangefinder frame parser: the documented example, frames split across reads, noise, a corrupt frame, starting mid-frame |
 | `test_look_bare` | the bare model on the real floor texture of the test hall with rocks, a pool, cables, a cone, a chair, wet patches and shadows planted at known places, plus the hall photo with hand-marked objects (`test/data`) |
+| `test_node_sim` | the real `landing_node.cpp` in closed loop with a simulated ArduCopter, rangefinder, camera over the hall floor, radio, ground station and pilot: never climbs after a take-over, never hits the ceiling, buzzer, brake, search, straight-down descent, pilot fighting the failsafe, sensor faults. `colcon test` runs 8 of them; see [docs/NODE_SIMULATION.md](docs/NODE_SIMULATION.md) |
 
 Results on the bare model (4.5 cm rocks, 30 random placements each, real hall floor texture):
 the look from altitude finds 21–29 of 30 depending on rock colour and resolution, and the close
@@ -199,7 +215,8 @@ ros2_ws/src/safe_landing/
   src/ultrasonic.cpp           rangefinder frame parser (no ROS)
   src/ultrasonic_node.cpp      ROS driver for the rangefinder on /dev/ttyUSB0
   include/safe_landing/        headers
-  test/                        the three test suites; test/data = hall photos
+  test/                        the test suites; test/data = hall photos
+  test/node_sim/               closed-loop simulation of landing_node (fake_ros/ = no-ROS stand-in)
   config/params.yaml           every tunable number (simulation defaults)
   config/site_bare_indoor.yaml overrides for the test hall / real drone
   launch/sim.launch.py         simulation: bridge, MAVROS, node, rosbag
@@ -218,7 +235,15 @@ sim/, tools/, docker/          simulation worlds, tools, container
 
 **Not yet done:**
 
-- **No flight yet.** Everything is tested on photos of the hall and planted scenes, not in the air.
+- **One real flight test, and it failed:** on 12 December 2026 the drone climbed into the ceiling
+  of the hall. Its log has not been read yet. In the code there were three ways to climb (the
+  hand-over assumed the 5 m look height; a stuck ultrasonic could raise the target height; RTL
+  as a fallback). All three are fixed and checked in the closed-loop simulation, but the new
+  version has **not flown yet**. The video of that test shows the drone also travelling far
+  across the hall, past the safety net: that looks like a wrong position estimate (GPS under the
+  roof, or optical flow) in LOITER / GUIDED, which the Pi cannot correct. Check the flight
+  controller's position source before trusting LOITER and GUIDED indoors. Next: props-off bench test, then a
+  low hover with someone on the motor kill.
 - **Gazebo end to end** has not been run with the C++ node.
 - **Camera calibration:** 53.5° is the OV5647's full-sensor field of view, not a calibration of
   this lens and mode. Rocks are judged in centimetres, so calibrate (`camera_calibration` is

@@ -10,15 +10,20 @@ dangerous part.
 | t after the loss | What |
 |---|---|
 | 0 | A link goes quiet (`failsafe_gcs_timeout_s` = 2 s, joystick 1 s), or ArduPilot sends a "GCS Failsafe" / "Radio Failsafe" STATUSTEXT (that one trips at once). |
-| +10 ms | The watchdog thread latches and asks ArduPilot for `GUIDED`. ArduPilot holds position when it enters GUIDED. This thread has its own callback group and never waits for camera or LOOK work. |
-| next control tick (50 ms) | The control thread takes over and picks a plan from height above ground: |
-| | below 4 m, no camera or no height: `LAND` straight away |
-| | 4 to 11 m: look for a spot from where it is, then confirm, descend, `LAND` |
-| | higher than 11 m: come down to 10 m first, then as above. It never climbs. |
-| any time after | A mode switch by the pilot (or an RTL from the autopilot) is overridden every 0.3 s: `GUIDED` while the algorithm runs, `LAND` once it is landing. If the autopilot or pilot selects `LAND`, the node follows it. |
-| fallbacks | No safe zone, too many looks, too many go-arounds, a lost rangefinder: `LAND` where it is. **Never RTL** once the link is lost. |
-| backstop | `GUIDED` refused for 1.5 s (no position estimate): `LAND`. Control thread silent for 2 s: the watchdog thread requests `LAND` itself. |
-| end | Touchdown or auto-disarm. `*_result.json` gets `"outcome": "failsafe_landed"` and a `failsafe` block. |
+| +10 ms | The watchdog thread latches, turns the buzzer on (aux function 30, Lost Vehicle Sound, through `MAV_CMD_DO_AUX_FUNCTION`) and asks for `LOITER`, once even if the mode already looks right: the mode it sees comes with the 1 Hz heartbeat and may be a second old. This thread has its own callback group and never waits for camera or LOOK work. |
+| next control tick (50 ms) | **Brake.** The ceiling is set: the drone is never sent above the height it is at now. It waits in `LOITER` until it has stopped (under 0.3 m/s, at most 8 s). If the flight controller has already switched to `LAND` for the same link loss, the Pi takes that over and asks for `LOITER` instead (`failsafe_take_over_fc_land`). After a failsafe of another kind (battery, EKF, ...) it follows the flight controller's `LAND`. |
+| when stopped | **Plan** from the height above the floor where it stopped: below `failsafe_min_look_agl_m` (2.5 m indoors), no camera or no height: `LAND` straight down. Otherwise `GUIDED`, look from that height (above 11 m: come down to 10 m first). It never climbs. |
+| search | Move over the chosen spot, hold until it is still (under 0.2 m/s for 1.5 s), confirm it, then descend **straight down** (only the height changes; no turning without the slope check). A close look at 3 m can reject it: then it looks again from where it is (no climbing back up). No spot wide enough: the widest gap that still fits the drone (`failsafe_fallback_radius_m`). Nothing at all in view: fly to another viewpoint at the same height, toward the open floor in the picture (at most 4 moves of up to 1 m, within 2 m of where it stopped). Still nothing: back over the most open floor seen, and `LAND` there. |
+| any time after | The wanted mode is asked for every 0.3 s even when it looks right, so a pilot who flips the mode switch (even to RTL, which climbs) gets at most about 0.4 s. |
+| backstop | `LOITER` or `GUIDED` refused for 1.5 s (no position estimate): `LAND`. Control thread silent for 2 s: the watchdog thread requests `LAND` itself. The flight controller's own `FS_GCS_TIMEOUT` (40 s) `LAND` during the search is followed. |
+| end | Touchdown or auto-disarm: buzzer off. `*_result.json` gets `"outcome": "failsafe_landed"` and a `failsafe` block. |
+
+**Never above the take-over height.** Every setpoint is clamped to the height at the take-over
+(link loss, or the pilot's hand-over to `GUIDED`). If the rangefinder reads more than 15 cm
+higher above the floor than at the take-over for 5 readings in a row (the height estimate has
+drifted), the limit comes down by that much. The rangefinder itself is checked against the
+height estimate (the local z the drone had on the floor before take-off): if they disagree for
+5 readings (a stuck ultrasonic), it is not used until they agree again.
 
 The latch is cleared only by restarting the node. A link is only watched after it has been
 heard once, and nothing trips while disarmed, so a bench with no ground station is quiet.
@@ -66,13 +71,17 @@ and the Pi could only follow. So the Pi acts first and the flight controller is 
 |---|---|---|
 | `FS_GCS_ENABLE` | 5 (Land) | Backstop if the Pi dies. |
 | `FS_GCS_TIMEOUT` | about 40 s (range 2 to 120) | Longer than a whole look, descend and land (about 25 s plus a retry). Shorter pre-empts the algorithm. Longer leaves you uncovered if the Pi dies. |
-| `FS_THR_ENABLE` | 3 (Land) | Radio loss is handled by the flight controller first. That lands without choosing a spot, and the Pi follows it. |
+| `FS_THR_ENABLE` | 3 (Land) | Radio loss: the flight controller switches to LAND at once; the Pi takes that over (brake, search). If the Pi is dead, the LAND stands. |
 | `FS_OPTIONS` | 12 (bit 2 plus bit 3) | Bit 2: don't leave GUIDED on a radio failsafe. Bit 3: keep landing on any further failsafe. |
 | `DISARM_DELAY` | default or lower | The node ends the run on auto-disarm. |
 
 Telemetry to the Pi: the serial port MAVROS uses needs `SERIALn_PROTOCOL` = 2 (MAVLink 2),
 and its stream rates must include extended status (landed state) and RC channels. If setpoints
 are ignored, check `SYSID_MYGCS` against MAVROS's `system_id`.
+
+**Indoors, keep RTL off the mode switch.** A pilot who selects RTL makes ArduPilot climb to
+`RTL_ALT` (15 m by default). The Pi switches it back within about 0.4 s, which in the simulation
+still costs about 0.1 m of climb.
 
 ## Running it
 
@@ -99,6 +108,7 @@ off. Pass `feel_enabled:=true` only if both range beams are connected.
 ## Tests
 
 `test/test_link_failsafe.cpp` covers the latch (including "reconnecting does not clear it"), the
-disarmed and arming behaviour, mode enforcement against a pilot who switches modes, and the
-height-based plan. `landing_node.cpp` itself needs ROS and MAVROS to build, so it is covered by
-the CI build, not by that test.
+disarmed and arming behaviour, mode enforcement against a pilot who switches modes, the
+height-based plan and the flight controller parameters. `test/node_sim` runs the real
+`landing_node.cpp` in closed loop against a simulated ArduCopter with these failsafes; see
+[NODE_SIMULATION.md](NODE_SIMULATION.md).
