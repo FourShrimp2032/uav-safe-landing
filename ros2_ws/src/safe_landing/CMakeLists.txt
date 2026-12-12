@@ -41,7 +41,11 @@ add_executable(ultrasonic_node src/ultrasonic_node.cpp)
 target_link_libraries(ultrasonic_node safe_landing_algorithms)
 ament_target_dependencies(ultrasonic_node rclcpp sensor_msgs)
 
-install(TARGETS landing_node ultrasonic_node DESTINATION lib/${PROJECT_NAME})
+add_executable(fc_failsafe_node src/fc_failsafe_node.cpp)
+target_link_libraries(fc_failsafe_node safe_landing_algorithms)
+ament_target_dependencies(fc_failsafe_node rclcpp std_msgs mavros_msgs)
+
+install(TARGETS landing_node ultrasonic_node fc_failsafe_node DESTINATION lib/${PROJECT_NAME})
 install(TARGETS safe_landing_algorithms DESTINATION lib)
 install(DIRECTORY include/ DESTINATION include)
 install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME})

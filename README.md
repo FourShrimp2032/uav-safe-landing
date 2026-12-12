@@ -69,20 +69,37 @@ previous version and prints a rollback command:
 
 ```bash
 cd uav-safe-landing-cpp
-COPYFILE_DISABLE=1 tar czf - --exclude .DS_Store ros2_ws/src/safe_landing scripts/deploy_on_pi.sh \
+COPYFILE_DISABLE=1 tar czf - --exclude .DS_Store ros2_ws/src/safe_landing scripts/deploy_on_pi.sh scripts/install_service.sh \
   | ssh safe-landing@uav-safe-landing.local 'rm -rf ~/deploy_safe_landing && mkdir -p ~/deploy_safe_landing && tar xzmf - --warning=no-unknown-keyword -C ~/deploy_safe_landing && bash ~/deploy_safe_landing/scripts/deploy_on_pi.sh'
 ```
 
 `scripts/survey_pi.sh` reports what is on the Pi without changing anything:
 `ssh safe-landing@uav-safe-landing.local 'bash -s' < scripts/survey_pi.sh`.
 
-On the Pi, start the camera and then the node with MAVROS:
+### Start at boot
+
+Once, on the Pi (asks for the sudo password):
 
 ```bash
-ros2 run camera_ros camera_node --ros-args -p width:=640 -p height:=480 \
-  -r '~/image_raw:=/landing/camera/image'
-ros2 launch safe_landing ardupilot.launch.py fcu_url:=/dev/ttyACM0:57600
+bash ~/deploy_safe_landing/scripts/install_service.sh
 ```
+
+This installs the `safe-landing` systemd service. From then on, every boot starts
+`ardupilot.launch.py`: MAVROS, the landing node, the camera (640 x 480 BGR888, 15 frames/s),
+the rangefinder and `fc_failsafe_node`. A crashed node is restarted; so is the whole service.
+`fc_failsafe_node` reads the flight controller's `FS_GCS_ENABLE`, `FS_GCS_TIMEOUT`,
+`FS_THR_ENABLE` and `FS_OPTIONS` and writes only those that differ (5, 40 s, 3, bits 2 and 3 set,
+bits 0, 1 and 4 cleared), never while armed, then reads them back. Look for `fc_failsafe:` in
+`journalctl -u safe-landing`. `set_fc_failsafe:=false` leaves the parameters alone.
+
+```bash
+systemctl status safe-landing          # running?
+journalctl -u safe-landing -f          # its log
+sudo systemctl stop safe-landing       # before record.launch.py (both want the camera)
+bash ~/deploy_safe_landing/scripts/install_service.sh remove
+```
+
+By hand instead: `ros2 launch safe_landing ardupilot.launch.py`.
 
 To start the rangefinder alone: `ros2 run safe_landing ultrasonic_node` (it publishes
 `/landing/range_down/range` and `/landing/range_down/scan`, which `landing_node` uses for height).
@@ -90,15 +107,17 @@ To start the rangefinder alone: `ros2 run safe_landing ultrasonic_node` (it publ
 ### Recording the camera and the rangefinder
 
 ```bash
-ros2 launch safe_landing record.launch.py                    # camera + rangefinder
-ros2 launch safe_landing record.launch.py with_mavros:=true  # + attitude, pose, state
-ros2 launch safe_landing record.launch.py compress:=true     # zstd: smaller, more CPU
+ros2 launch safe_landing record.launch.py                          # camera + rangefinder
+ros2 launch safe_landing record.launch.py with_mavros:=true        # + attitude, pose, state
+ros2 launch safe_landing record.launch.py fps:=30 compress:=false  # everything, raw
 ```
 
 It starts `camera_ros` (640 × 480 into `/landing/camera/image`), `ultrasonic_node` and, if asked,
 MAVROS, and records everything into `~/landing_bags/<time>/` (mcap). Ctrl-C stops it and closes the
-bag. Raw frames take about 11 MB/s at 12 frames/s, roughly 40 GB an hour. Set the Pi's clock first:
-it has no internet, and the bag stamps every message with it.
+bag. Left to itself `camera_ros` sends XRGB8888 at 30 frames/s: a first test recorded 1.3 GB in 36 s
+(~36 MB/s, the 64 GB card full in ~20 minutes), with the rangefinder at ~10 readings/s. So by default
+the camera sends BGR888 at 15 frames/s and the bag is zstd-compressed; check with `ros2 bag info`.
+Set the Pi's clock first: it has no internet, and the bag stamps every message with it.
 
 `ardupilot.launch.py` loads `config/params.yaml`, then `config/site_bare_indoor.yaml` (ground
 model `auto`, look height 5 m, landing radius 0.75 m, close look at 3 m, camera 640 × 480 at 53.5°),
@@ -181,10 +200,12 @@ ros2_ws/src/safe_landing/
   config/params.yaml           every tunable number (simulation defaults)
   config/site_bare_indoor.yaml overrides for the test hall / real drone
   launch/sim.launch.py         simulation: bridge, MAVROS, node, rosbag
-  launch/ardupilot.launch.py   real drone: MAVROS (ArduPilot) + node
+  launch/ardupilot.launch.py   real drone: MAVROS, node, camera, rangefinder, FC failsafe params
+  src/fc_failsafe_node.cpp     sets the flight controller's FS_* failsafe parameters
   launch/record.launch.py      record camera + rangefinder (+ MAVROS) to a rosbag
 docs/                          failsafe and bare-ground details
 scripts/deploy_on_pi.sh        deploy to the Pi with backup and rollback
+scripts/install_service.sh     start everything at boot (systemd)
 scripts/survey_pi.sh           read-only report of what is on the Pi
 scripts/run_sim.sh, batch.sh   simulation runs
 sim/, tools/, docker/          simulation worlds, tools, container
@@ -199,11 +220,13 @@ sim/, tools/, docker/          simulation worlds, tools, container
 - **Camera calibration:** 53.5° is the OV5647's full-sensor field of view, not a calibration of
   this lens and mode. Rocks are judged in centimetres, so calibrate (`camera_calibration` is
   installed on the Pi) and set `camera_hfov_deg`, `camera_width`, `camera_height`.
-- **Ultrasonic rangefinder driver** (`ultrasonic_node`) is new: its parser is unit-tested against
-  the DFRobot protocol, but it has not been run against the sensor yet. If it logs "no valid
-  reading", the sensor speaks a different protocol.
-- **ArduPilot parameters:** `FS_GCS_ENABLE`, `FS_GCS_TIMEOUT`, `FS_THR_ENABLE` and `FS_OPTIONS`
-  are recommended in the failsafe doc but not set on the flight controller yet.
+- **Ultrasonic rangefinder driver** (`ultrasonic_node`) reads the real sensor (~10 readings/s with
+  valid checksums in the first recording); its distances have not been checked against a tape
+  measure yet.
+- **ArduPilot parameters** are set by `fc_failsafe_node` through MAVROS. Check its log line on
+  the real flight controller once.
+- **After a link-loss landing** the latch stays set until the node restarts: reboot (or
+  `sudo systemctl restart safe-landing`) before the next flight.
 - **Unverified on the bench:** whether the Pi sees the ground station's heartbeat through MAVROS,
   the exact STATUSTEXT strings of this firmware, and how the joystick reaches the drone.
 - **Landing radius:** set `required_radius_m` from the drone's size (half its diagonal plus a margin).

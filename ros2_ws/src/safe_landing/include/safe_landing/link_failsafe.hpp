@@ -132,4 +132,33 @@ bool statustext_is_failsafe(const std::string &text,
                             const std::vector<std::string> &patterns,
                             const std::vector<std::string> &ignore);
 
+// ---------------------------------------------------------------------------
+// The flight controller's own failsafe settings (ArduCopter). The Pi acts first;
+// these make the flight controller land too, as a backstop if the Pi dies, and keep
+// it from fighting the Pi. Values checked against the ArduCopter GCS failsafe page.
+
+struct FcParamWrite {
+    std::string name;
+    double value = 0.0;
+};
+
+struct FcFailsafeCheck {
+    std::vector<FcParamWrite> writes;    // what has to change
+    std::vector<std::string> missing;    // not reported by the flight controller
+};
+
+// FS_OPTIONS bits (value = 1 << bit).
+constexpr long kFsOptContinueAutoOnRc = 1;       // bit 0
+constexpr long kFsOptContinueAutoOnGcs = 2;      // bit 1
+constexpr long kFsOptContinueGuidedOnRc = 4;     // bit 2
+constexpr long kFsOptContinueLanding = 8;        // bit 3
+constexpr long kFsOptContinuePilotOnGcs = 16;    // bit 4
+
+// FS_GCS_ENABLE = 5 (always Land), FS_GCS_TIMEOUT = gcs_timeout_s,
+// FS_THR_ENABLE = 3 (always Land), FS_OPTIONS: bits 2 and 3 set; bits 0, 1 and 4 cleared
+// (each would let a failsafe carry on without landing); any other bit kept.
+// `current` holds what the flight controller reported; absent names go to `missing`.
+FcFailsafeCheck check_fc_failsafe(const std::vector<std::pair<std::string, double>> &current,
+                                  double gcs_timeout_s);
+
 }  // namespace safe_landing

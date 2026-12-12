@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <sstream>
 #include <utility>
+#include <map>
 
 namespace safe_landing {
 
@@ -158,6 +159,36 @@ bool statustext_is_failsafe(const std::string &text,
         }
     }
     return false;
+}
+
+FcFailsafeCheck check_fc_failsafe(const std::vector<std::pair<std::string, double>> &current,
+                                  double gcs_timeout_s) {
+    std::map<std::string, double> have(current.begin(), current.end());
+    FcFailsafeCheck out;
+    auto want = [&](const std::string &name, double value, double tolerance) {
+        auto found = have.find(name);
+        if (found == have.end()) {
+            out.missing.push_back(name);
+        } else if (std::abs(found->second - value) > tolerance) {
+            out.writes.push_back({name, value});
+        }
+    };
+    want("FS_GCS_ENABLE", 5.0, 0.01);
+    want("FS_GCS_TIMEOUT", gcs_timeout_s, 0.05);
+    want("FS_THR_ENABLE", 3.0, 0.01);
+    auto options = have.find("FS_OPTIONS");
+    if (options == have.end()) {
+        out.missing.push_back("FS_OPTIONS");
+    } else {
+        long bits = std::lround(options->second);
+        long wanted = (bits | kFsOptContinueGuidedOnRc | kFsOptContinueLanding) &
+                      ~(kFsOptContinueAutoOnRc | kFsOptContinueAutoOnGcs |
+                        kFsOptContinuePilotOnGcs);
+        if (wanted != bits) {
+            out.writes.push_back({"FS_OPTIONS", static_cast<double>(wanted)});
+        }
+    }
+    return out;
 }
 
 }  // namespace safe_landing
