@@ -56,7 +56,7 @@ work cannot delay it. Details and the ArduPilot parameters:
 | Flight controller | Stellar H7 V2, ArduPilot | USB, `/dev/ttyACM0` |
 | USB-UART adapter | Silicon Labs CP2102 | `/dev/ttyUSB0` |
 | Camera | OmniVision OV5647 | seen by libcamera on the Pi; run through `camera_ros` |
-| Ultrasonic rangefinder | marked `A0120AU` | read on `/dev/ttyUSB0` at 9600 baud; no ROS driver in this repo yet |
+| Ultrasonic rangefinder | marked `A0120AU` | `/dev/ttyUSB0`, 9600 baud, DFRobot 0xFF-frame protocol; `ultrasonic_node` |
 | Ground station | Extender GS | |
 
 **Simulation** (`sim/models/x500_landing`): PX4 x500 with a 1280 × 720, 102° downward camera and
@@ -83,6 +83,22 @@ ros2 run camera_ros camera_node --ros-args -p width:=640 -p height:=480 \
   -r '~/image_raw:=/landing/camera/image'
 ros2 launch safe_landing ardupilot.launch.py fcu_url:=/dev/ttyACM0:57600
 ```
+
+To start the rangefinder alone: `ros2 run safe_landing ultrasonic_node` (it publishes
+`/landing/range_down/range` and `/landing/range_down/scan`, which `landing_node` uses for height).
+
+### Recording the camera and the rangefinder
+
+```bash
+ros2 launch safe_landing record.launch.py                    # camera + rangefinder
+ros2 launch safe_landing record.launch.py with_mavros:=true  # + attitude, pose, state
+ros2 launch safe_landing record.launch.py compress:=true     # zstd: smaller, more CPU
+```
+
+It starts `camera_ros` (640 × 480 into `/landing/camera/image`), `ultrasonic_node` and, if asked,
+MAVROS, and records everything into `~/landing_bags/<time>/` (mcap). Ctrl-C stops it and closes the
+bag. Raw frames take about 11 MB/s at 12 frames/s, roughly 40 GB an hour. Set the Pi's clock first:
+it has no internet, and the bag stamps every message with it.
 
 `ardupilot.launch.py` loads `config/params.yaml`, then `config/site_bare_indoor.yaml` (ground
 model `auto`, look height 5 m, landing radius 0.75 m, close look at 3 m, camera 640 × 480 at 53.5°),
@@ -136,6 +152,7 @@ colcon test --packages-select safe_landing && colcon test-result --verbose
 |---|---|
 | `test_algorithms` | camera geometry, the summer model, the rangefinder ground check, moving objects |
 | `test_link_failsafe` | the latch (a reconnect does not clear it), disarmed/arming behaviour, mode enforcement against a pilot, the landing plan by height |
+| `test_ultrasonic` | the rangefinder frame parser: the documented example, frames split across reads, noise, a corrupt frame, starting mid-frame |
 | `test_look_bare` | the bare model on the real floor texture of the test hall with rocks, a pool, cables, a cone, a chair, wet patches and shadows planted at known places, plus the hall photo with hand-marked objects (`test/data`) |
 
 Results on the bare model (4.5 cm rocks, 30 random placements each, real hall floor texture):
@@ -157,12 +174,15 @@ ros2_ws/src/safe_landing/
   src/feel.cpp                 rangefinders: slope and bump check
   src/motion.cpp               camera: moving objects
   src/geometry.cpp             pixel <-> ground, beam -> 3D point
+  src/ultrasonic.cpp           rangefinder frame parser (no ROS)
+  src/ultrasonic_node.cpp      ROS driver for the rangefinder on /dev/ttyUSB0
   include/safe_landing/        headers
   test/                        the three test suites; test/data = hall photos
   config/params.yaml           every tunable number (simulation defaults)
   config/site_bare_indoor.yaml overrides for the test hall / real drone
   launch/sim.launch.py         simulation: bridge, MAVROS, node, rosbag
   launch/ardupilot.launch.py   real drone: MAVROS (ArduPilot) + node
+  launch/record.launch.py      record camera + rangefinder (+ MAVROS) to a rosbag
 docs/                          failsafe and bare-ground details
 scripts/deploy_on_pi.sh        deploy to the Pi with backup and rollback
 scripts/survey_pi.sh           read-only report of what is on the Pi
@@ -179,8 +199,9 @@ sim/, tools/, docker/          simulation worlds, tools, container
 - **Camera calibration:** 53.5° is the OV5647's full-sensor field of view, not a calibration of
   this lens and mode. Rocks are judged in centimetres, so calibrate (`camera_calibration` is
   installed on the Pi) and set `camera_hfov_deg`, `camera_width`, `camera_height`.
-- **Ultrasonic rangefinder:** it is on the Pi (`/dev/ttyUSB0`), but there is no ROS driver for it
-  here, so the node uses the autopilot's height estimate.
+- **Ultrasonic rangefinder driver** (`ultrasonic_node`) is new: its parser is unit-tested against
+  the DFRobot protocol, but it has not been run against the sensor yet. If it logs "no valid
+  reading", the sensor speaks a different protocol.
 - **ArduPilot parameters:** `FS_GCS_ENABLE`, `FS_GCS_TIMEOUT`, `FS_THR_ENABLE` and `FS_OPTIONS`
   are recommended in the failsafe doc but not set on the flight controller yet.
 - **Unverified on the bench:** whether the Pi sees the ground station's heartbeat through MAVROS,

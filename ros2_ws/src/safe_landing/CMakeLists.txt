@@ -21,6 +21,7 @@ add_library(safe_landing_algorithms
     src/motion.cpp
     src/link_failsafe.cpp
     src/look_bare.cpp
+    src/ultrasonic.cpp
 )
 target_include_directories(safe_landing_algorithms PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -35,7 +36,12 @@ ament_target_dependencies(landing_node
     rclcpp std_msgs geometry_msgs sensor_msgs mavros_msgs cv_bridge
 )
 
-install(TARGETS landing_node DESTINATION lib/${PROJECT_NAME})
+# Driver for the UART ultrasonic rangefinder on the Pi (/dev/ttyUSB0).
+add_executable(ultrasonic_node src/ultrasonic_node.cpp)
+target_link_libraries(ultrasonic_node safe_landing_algorithms)
+ament_target_dependencies(ultrasonic_node rclcpp sensor_msgs)
+
+install(TARGETS landing_node ultrasonic_node DESTINATION lib/${PROJECT_NAME})
 install(TARGETS safe_landing_algorithms DESTINATION lib)
 install(DIRECTORY include/ DESTINATION include)
 install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME})
@@ -55,6 +61,10 @@ if(BUILD_TESTING)
     target_compile_definitions(test_look_bare PRIVATE
         SAFE_LANDING_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/test/data")
     add_test(NAME look_bare COMMAND test_look_bare)
+
+    add_executable(test_ultrasonic test/test_ultrasonic.cpp)
+    target_link_libraries(test_ultrasonic safe_landing_algorithms)
+    add_test(NAME ultrasonic COMMAND test_ultrasonic)
 endif()
 
 ament_package()
