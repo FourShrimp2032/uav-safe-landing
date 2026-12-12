@@ -1,139 +1,201 @@
-# UAV safe landing: "look, then feel"
+# UAV safe landing (C++ / ROS 2)
 
-A quadcopter lands safely on unprepared ground using one downward camera and two cheap laser rangefinders. It needs no LiDAR scanner and no stereo camera. Everything runs first in Gazebo (PX4 SITL + ROS 2 + MAVROS) and then moves to a real drone.
+A quadcopter finds a safe spot and lands on unprepared ground, using a downward camera (and,
+where fitted, rangefinders). It also lands by itself when it loses the link to the ground
+station or the joystick, and keeps landing even if the link comes back.
+
+The runtime is one ROS 2 node in C++ (`landing_node`). It runs in Gazebo with PX4, and on
+the real drone, a Raspberry Pi 5 with ArduPilot on a Stellar H7 V2.
+
+**Status:** builds and passes its tests on the Raspberry Pi. **It has not flown yet.** See
+[Status and known limits](#status-and-known-limits) before the first flight.
 
 ## How it works
 
-1. **Look (10 m up):** the camera image is cut into 25 cm squares. A square is bad if it isn't grass or dirt coloured, or if its texture is busy (bushes, rocks, roofs, objects). The drone picks the open spot with at least 1 m clearance that is closest to the mission point. (`look.py`)
-2. **Move** over that spot and **confirm** it from straight above.
-3. **Descend and feel:** one rangefinder points straight down and one is tilted 15° forward. From 5 m down, the drone turns at 45°/s while descending, so the tilted laser dot draws a spiral over the landing circle. A plane is fitted to all the points:
-   - tilt > 10° → slope, abort
-   - points more than 12 cm off the plane → rock, hole or bush, abort
+1. **Look.** The camera image is cut into 25 cm cells. A cell is bad if it holds anything
+   that isn't open ground. The drone picks the open spot with enough clear space around it
+   (`required_radius_m`) closest to where it was sent. Two ground models:
+   - `summer`: the original rules for fields: green or brown, saturated, few edges (`look.cpp`).
+   - `bare`: dirt, concrete and indoor floors. It learns the floor colour from the picture and
+     flags anything of another colour (pool, cone, cable), much brighter or darker than the
+     floor nearby, rocks from about 4 cm (a lit top plus its shadow), and cables or cracks
+     (`look_bare.cpp`, [docs/BARE_GROUND_LOOK.md](docs/BARE_GROUND_LOOK.md)).
+   - `auto` picks `summer` when at least 35 % of the view is vegetation, else `bare`.
+2. **Move** over the spot and **confirm** it from straight above.
+3. **Descend.**
+   - With two rangefinders (the simulation): from 5 m the drone turns while descending, so the
+     tilted beam draws a spiral over the landing circle; too much slope or a bump aborts (`feel.cpp`).
+   - With the camera only (the real drone, `feel_enabled: false`): at `close_look_agl_m` (3 m)
+     the drone stops, looks at the spot again with a more sensitive rock setting, and goes
+     around if anything is there.
+4. All the way down, the camera watches for **moving objects** (people, animals) near the
+   landing circle; one aborts the landing until 0.7 m above the ground (`motion.cpp`).
+5. **Land** (PX4 `AUTO.LAND` / ArduPilot `LAND`). Otherwise **go around**, mark the spot as
+   bad and look again. After 3 failed attempts: return home, or land in place if the link is lost.
 
-   (`feel.py`)
-4. Meanwhile the camera watches for **moving objects** (people, animals, cars) by aligning consecutive frames on the ground and looking for what still changed. Anything moving near the landing circle triggers an abort, until the drone is 0.7 m above the ground. The camera is a wide-angle one (102°) so that it still sees a few metres around the spot near the ground. Roofs and tree tops also seem to move while the drone descends (they are closer, so they grow faster in the picture). That is told apart because they move straight outwards from the point below the drone, and because the camera already saw them as obstacles before the descent. (`motion.py`)
-5. **Land** with PX4's AUTO.LAND if the ground check passed. Otherwise **go around**: climb back to 10 m, mark the spot as bad, and look again. After 3 failed attempts, return home (RTL).
+### Link-loss failsafe
 
-The camera only decides *where to look*. The lasers decide *whether it's safe*, so a camera mistake (a shadow, a slope it can't see) costs a retry, not a crash.
+The node watches the ground-station heartbeat (2 s), a joystick topic (1 s) and the autopilot's
+own "GCS Failsafe" / "Radio Failsafe" messages. On a loss while armed it **latches**: the drone
+goes to `GUIDED`, then looks and lands as above. Below 4 m (2.5 m indoors), or without a camera,
+it lands straight down. It never climbs and never returns home without a link. A reconnect is
+only logged; a pilot switching modes is overridden every 0.3 s. Only a disarm or a restart of
+the node ends it.
 
-## Hardware this simulates
+The watchdog runs in its own callback group on a second executor thread, so camera and LOOK
+work cannot delay it. Details and the ArduPilot parameters:
+[docs/ARDUPILOT_FAILSAFE.md](docs/ARDUPILOT_FAILSAFE.md).
 
-| Part | Price | Mass |
+## Hardware
+
+**Real drone:**
+
+| Part | Model | Notes |
 |---|---|---|
-| Raspberry Pi 5 (4 GB) + cooler | ~$65 | ~50 g |
-| Pi Camera Module 3 Wide (102°), pointing down | ~$35 | ~4 g |
-| 2× Benewake TF-Luna (down + 15° tilt) | ~$45 | ~10 g |
-| 5 V BEC, cables, mount | ~$30 | ~70 g |
-| **Total** | **~$175** | **~135 g, ~9 W** |
+| Companion computer | Raspberry Pi 5, 4 GB, Active Cooler | Ubuntu 24.04, ROS 2 Jazzy, MAVROS, OpenCV 4.6 |
+| Flight controller | Stellar H7 V2, ArduPilot | USB, `/dev/ttyACM0` |
+| USB-UART adapter | Silicon Labs CP2102 | `/dev/ttyUSB0` |
+| Camera | OmniVision OV5647 | seen by libcamera on the Pi; run through `camera_ros` |
+| Ultrasonic rangefinder | marked `A0120AU` | read on `/dev/ttyUSB0` at 9600 baud; no ROS driver in this repo yet |
+| Ground station | Extender GS | |
 
-## Run it on a Mac
+**Simulation** (`sim/models/x500_landing`): PX4 x500 with a 1280 × 720, 102° downward camera and
+two rangefinders (straight down and tilted 15°).
 
-Gazebo and ROS 2 don't run natively on macOS, so everything runs in Docker and you watch Gazebo in your browser.
+## Run it on the real drone
 
-1. Install [Docker Desktop](https://www.docker.com/products/docker-desktop/). In Settings → Resources, give it at least **4 CPUs and 8 GB of memory**.
-2. Clone this repo and build the image. The first build downloads several GB and compiles PX4, which takes 30–60 minutes.
+From the Mac, copy the package to the Pi, build it and run the tests in one go. It keeps the
+previous version and prints a rollback command:
+
+```bash
+cd uav-safe-landing-cpp
+COPYFILE_DISABLE=1 tar czf - --exclude .DS_Store ros2_ws/src/safe_landing scripts/deploy_on_pi.sh \
+  | ssh safe-landing@uav-safe-landing.local 'rm -rf ~/deploy_safe_landing && mkdir -p ~/deploy_safe_landing && tar xzmf - --warning=no-unknown-keyword -C ~/deploy_safe_landing && bash ~/deploy_safe_landing/scripts/deploy_on_pi.sh'
+```
+
+`scripts/survey_pi.sh` reports what is on the Pi without changing anything:
+`ssh safe-landing@uav-safe-landing.local 'bash -s' < scripts/survey_pi.sh`.
+
+On the Pi, start the camera and then the node with MAVROS:
+
+```bash
+ros2 run camera_ros camera_node --ros-args -p width:=640 -p height:=480 \
+  -r '~/image_raw:=/landing/camera/image'
+ros2 launch safe_landing ardupilot.launch.py fcu_url:=/dev/ttyACM0:57600
+```
+
+`ardupilot.launch.py` loads `config/params.yaml`, then `config/site_bare_indoor.yaml` (ground
+model `auto`, look height 5 m, landing radius 0.75 m, close look at 3 m, camera 640 × 480 at 53.5°),
+then sets `autopilot: ardupilot`. The pilot flies to the area and switches to `GUIDED` to hand
+over; a link loss does that by itself.
+
+## Run the simulation on a Mac
+
+Gazebo and ROS 2 don't run natively on macOS, so everything runs in Docker and Gazebo shows in
+your browser.
+
+1. Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) and give it at
+   least 4 CPUs and 8 GB of memory.
+2. Build the image (the first build compiles PX4, 30–60 minutes):
    ```bash
-   git clone https://github.com/FourShrimp2032/uav-safe-landing.git
-   cd uav-safe-landing
+   cd uav-safe-landing-cpp
    docker compose up -d --build
    ```
-3. Open **http://localhost:6080/vnc.html** and click Connect. This is the container's screen, and Gazebo will appear here.
-4. Open a shell inside the container and start a landing:
+3. Open **http://localhost:6080/vnc.html** and click Connect.
+4. Start a landing:
    ```bash
    docker compose exec sim bash
    ./scripts/run_sim.sh c1_field
    ```
-   The first run builds the ROS package. The drone takes off, flies to the mission point at 10 m, picks a spot, and lands. The terminal prints every decision (`LOOK -> MOVE ...`).
 
-Gazebo renders on the CPU inside Docker, so it runs slower than real time. That's expected, and the landing logic runs on simulation time, so the results are the same.
+Worlds: `c1_field` (bushes and rocks), `c2_hill` (a slope the camera can't see), `c3_town`
+(houses, trees, a road), `c4_dynamic` (a person walks into the landing zone), `c5_shadows_water`
+(long shadows, a blue pond and an algae-covered one). To change a world, edit `WORLDS` in
+`tools/make_worlds.py` and run it.
 
-**Worlds:** `c1_field` (bushes and rocks), `c2_hill` (a slope the camera can't see), `c3_town` (houses, trees and a road), `c4_dynamic` (a person walks into the landing zone), `c5_shadows_water` (a stress test: low evening sun with long tree shadows, a blue pond and a green, algae-covered one). `c4_dynamic` downloads the person model from Gazebo Fuel the first time, so it needs internet.
+Watching and results:
 
-### Watching what the algorithm sees
-In a second shell (`docker compose exec sim bash`):
 ```bash
-ros2 run rqt_image_view rqt_image_view /landing/debug/look   # bad squares red, candidates yellow
-ros2 topic echo /landing/status                              # state, height, ground check
-rviz2                                                        # add PointCloud2 /landing/debug/feel_points (frame: map)
+ros2 run rqt_image_view rqt_image_view /landing/debug/look   # bad cells red, candidates yellow
+ros2 topic echo /landing/status                              # state, height, ground check, failsafe
+python3 tools/debug_video.py c3_town                         # video of what the camera saw
+./scripts/batch.sh c1_field 30 && python3 tools/summarize.py c1_field   # KPI batch
 ```
 
-### Replaying what the camera saw
-Every run records the debug picture in its rosbag. To turn the newest run of a world into a video:
+Each run writes `logs/<world>/*_log.csv`, `*_result.json` (outcome, attempts, every state
+change, the failsafe) and a rosbag.
+
+## Tests
+
 ```bash
-python3 tools/debug_video.py c3_town
+colcon build --packages-select safe_landing
+colcon test --packages-select safe_landing && colcon test-result --verbose
 ```
-This writes `logs/c3_town/bag_<time>_look.mp4` and a folder with one picture per LOOK / CONFIRM decision, which you can open on your Mac. The colours are the same as in the live view.
 
-### Results and KPIs
-Each run writes to `logs/<world>/` on your Mac:
-- `*_log.csv`: state, position, height, ground-check numbers, at 10 Hz (NFR-04)
-- `*_result.json`: outcome, landing error, attempts, every state change and why
-- `bag_*`: rosbag of all topics
-
-For KPI-4 (≥ 30 runs per scenario), run a headless batch and summarize it:
-```bash
-./scripts/batch.sh c1_field 30
-python3 tools/summarize.py c1_field
-```
-The summary checks every landing spot against the world's ground truth (slope < 10°, ≥ 0.5 m from any hazard) and reports KPI-2, KPI-3 and KPI-4.
-
-KPI-1 (the camera sees 20 × 20 cm objects from 10 m) was measured offline: 128 frames rendered from 10 m with the 1280 × 720, 102° camera, 448 objects 5–15 cm tall on grass, fed to `find_spots`. An object counts as seen if a cell it covers is marked bad.
-
-| Object | Seen |
+| Suite | What it checks |
 |---|---|
-| grey stone | 100 % |
-| dark | 100 % |
-| brown, as bright as the grass | 100 % |
-| green, close to grass colour | 92 % |
+| `test_algorithms` | camera geometry, the summer model, the rangefinder ground check, moving objects |
+| `test_link_failsafe` | the latch (a reconnect does not clear it), disarmed/arming behaviour, mode enforcement against a pilot, the landing plan by height |
+| `test_look_bare` | the bare model on the real floor texture of the test hall with rocks, a pool, cables, a cone, a chair, wet patches and shadows planted at known places, plus the hall photo with hand-marked objects (`test/data`) |
 
-No cell was marked bad on bare grass. Before the colour-edge check was added, brown objects were seen 67 % of the time and green ones 72 %, because they pass the colour rule and are about as bright as the grass.
+Results on the bare model (4.5 cm rocks, 30 random placements each, real hall floor texture):
+the look from altitude finds 21–29 of 30 depending on rock colour and resolution, and the close
+look 28–30 of 30; the pool, 1 cm cables, the cone and the chair are always flagged, and every
+one of the 17 marked objects on the hall photo is flagged. Full tables in
+[docs/BARE_GROUND_LOOK.md](docs/BARE_GROUND_LOOK.md).
+
+GitHub Actions builds the package and runs the suites on every push.
 
 ## Repository layout
 
 ```
 ros2_ws/src/safe_landing/
-  safe_landing/look.py          camera: find open ground            (pure Python, unit-tested)
-  safe_landing/feel.py          rangefinders: slope + bump check     (pure Python, unit-tested)
-  safe_landing/motion.py        camera: moving objects               (pure Python, unit-tested)
-  safe_landing/geometry.py      pixel <-> ground, beam -> 3D point   (pure Python, unit-tested)
-  safe_landing/landing_node.py  ROS 2 node: state machine + MAVROS
-  config/params.yaml            every tunable number
-  launch/sim.launch.py          bridge + MAVROS + node + rosbag
-sim/models/x500_landing/        PX4 x500 + camera + 2 rangefinders
-sim/px4/airframes/              PX4 airframe: x500 that arms without RC or QGroundControl
-sim/worlds/                     C1-C4 (generated, don't edit by hand)
-tools/make_worlds.py            generates worlds, textures, ground truth
-tools/summarize.py              KPI report
-scripts/run_sim.sh, batch.sh    run one landing / a batch
-docker/                         the simulation container
+  src/landing_node.cpp         ROS 2 node: state machine, MAVROS, link-loss failsafe
+  src/link_failsafe.cpp        failsafe logic: watchdog, latch, mode rules, landing plan
+  src/look.cpp                 LOOK: summer model, spot selection
+  src/look_bare.cpp            LOOK: bare-ground model
+  src/feel.cpp                 rangefinders: slope and bump check
+  src/motion.cpp               camera: moving objects
+  src/geometry.cpp             pixel <-> ground, beam -> 3D point
+  include/safe_landing/        headers
+  test/                        the three test suites; test/data = hall photos
+  config/params.yaml           every tunable number (simulation defaults)
+  config/site_bare_indoor.yaml overrides for the test hall / real drone
+  launch/sim.launch.py         simulation: bridge, MAVROS, node, rosbag
+  launch/ardupilot.launch.py   real drone: MAVROS (ArduPilot) + node
+docs/                          failsafe and bare-ground details
+scripts/deploy_on_pi.sh        deploy to the Pi with backup and rollback
+scripts/survey_pi.sh           read-only report of what is on the Pi
+scripts/run_sim.sh, batch.sh   simulation runs
+sim/, tools/, docker/          simulation worlds, tools, container
 ```
-
-To change a world, edit the `WORLDS` table in `tools/make_worlds.py` and run `python3 tools/make_worlds.py`.
-
-## Tests without Gazebo
-
-The algorithms are tested on top-down renders of the same worlds, and on a simulated descent spiral over the analytic terrain. These tests run on any computer with Python, including your Mac:
-```bash
-pip install numpy opencv-python-headless pillow pyyaml pytest
-python3 -m pytest ros2_ws/src/safe_landing/test
-```
-GitHub Actions runs them on every push.
 
 ## Status and known limits
 
-- The algorithms pass their unit tests. **The full Gazebo run has not been tried end to end yet.** The first run may need small fixes: topic names, PX4 start-up timing, or thresholds tuned to how Gazebo actually renders the textures. Start with `c1_field`.
-- **Shadows:** the drone's own shadow moves when the drone moves, which can look like a moving object. Shadows are turned off in C1, C2 and C4 and on in C3 (NFR-05). Expect to tune `motion.py` there.
-- **Sun glare:** a reflection of the sun (on water, a wet roof, a car) slides across the picture as the drone moves, so the moving-object check can take it for something moving. The simulated sun has no specular light for this reason; test over shiny surfaces outdoors.
-- **Thin obstacles** such as power lines and thin branches aren't seen reliably by either sensor.
-- **Sparse coverage:** a small rock between two loops of the spiral can be missed. Descending slower or turning faster makes the spiral denser.
-- **Green water:** a pond covered in algae is grass-coloured and smooth, and to the rangefinders it is flat ground. The colour-edge check marks its shore, but its middle still looks like a lawn, so a large green pond could still be chosen. Clear blue water is rejected by the colour check. `c5_shadows_water` contains both. A learned water detector (plan B) is the planned fix.
-- **Deep shadows:** if shadows are dark enough, shadowed grass fails the brightness check and the drone lands in the sun further from the mission point. That is safe, but it is not where it was sent.
-- **Real sunlight** shortens the TF-Luna's range on dark grass. The check starts at 5 m, so test outdoors early.
+**Not yet done:**
 
-## Moving to the real drone
+- **No flight yet.** Everything is tested on photos of the hall and planted scenes, not in the air.
+- **Gazebo end to end** has not been run with the C++ node.
+- **Camera calibration:** 53.5° is the OV5647's full-sensor field of view, not a calibration of
+  this lens and mode. Rocks are judged in centimetres, so calibrate (`camera_calibration` is
+  installed on the Pi) and set `camera_hfov_deg`, `camera_width`, `camera_height`.
+- **Ultrasonic rangefinder:** it is on the Pi (`/dev/ttyUSB0`), but there is no ROS driver for it
+  here, so the node uses the autopilot's height estimate.
+- **ArduPilot parameters:** `FS_GCS_ENABLE`, `FS_GCS_TIMEOUT`, `FS_THR_ENABLE` and `FS_OPTIONS`
+  are recommended in the failsafe doc but not set on the flight controller yet.
+- **Unverified on the bench:** whether the Pi sees the ground station's heartbeat through MAVROS,
+  the exact STATUSTEXT strings of this firmware, and how the joystick reaches the drone.
+- **Landing radius:** set `required_radius_m` from the drone's size (half its diagonal plus a margin).
 
-- Wire the downward TF-Luna to the flight controller, so PX4 uses it for landing even if the Pi crashes. The Pi reads it back through MAVROS (`/mavros/distance_sensor/...`). Wire the tilted one to the Pi (UART or I2C). A small driver node then publishes both as `sensor_msgs/LaserScan` on `/landing/range_down/scan` and `/landing/range_tilt/scan`.
-- Use `camera_ros` (libcamera) for the Pi camera. Calibrate it, and put the real FOV and resolution in `params.yaml` *and* in `model.sdf`, so the simulation sees what the real camera sees. The wide lens bends straight lines near the edges, so undistort each frame with the calibration (`cv2.undistort`) before the node uses it; the simulated camera has no distortion.
-- Set `auto_takeoff: false`. The pilot flies to the area and switches to OFFBOARD to hand over, and switching out of OFFBOARD at any time takes control back immediately.
-- MAVROS `fcu_url` becomes the serial port, for example `/dev/ttyAMA0:921600`.
-- Order: bench test, then hover and scan without landing (record bags), then land on a prepared pad, then rough ground. Always with a pilot ready to take over.
+**Limits of the design:**
+
+- **No GPS indoors.** ArduPilot accepts `GUIDED` only with a position estimate (for example
+  optical flow). Without one the failsafe lands straight down and the drone cannot fly to a spot.
+- **One rangefinder** cannot do the slope and bump spiral, so on the real drone the descent is
+  camera-only (`feel_enabled: false`).
+- **Bare model:** a rock the colour of the floor is seen only by its shadow; flat cardboard is
+  flagged at its edges only; 2–3 cm pebbles are sometimes flagged, which costs landing spots.
+- **No handover after a link loss:** by design the pilot cannot take the drone back by switching
+  modes; only a disarm or a node restart ends it.
+- **Summer model:** a green algae-covered pond can look like a lawn; thin wires and branches are
+  not seen reliably; deep shadows can push the landing away from the mission point.
