@@ -27,9 +27,9 @@ RUN add-apt-repository -y universe \
          > /etc/apt/sources.list.d/ros2.list \
     && apt-get update && apt-get install -y --no-install-recommends \
         ros-jazzy-desktop ros-jazzy-ros-gz ros-jazzy-mavros ros-jazzy-mavros-extras \
-        ros-jazzy-cv-bridge ros-jazzy-sensor-msgs-py \
+        ros-jazzy-cv-bridge libopencv-dev \
         python3-colcon-common-extensions python3-rosdep \
-        python3-opencv python3-yaml python3-pytest python3-numpy python3-pil \
+        python3-opencv python3-yaml python3-numpy python3-pil \
     && rm -rf /var/lib/apt/lists/*
 
 # MAVROS needs these geoid files to start
