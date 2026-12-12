@@ -1,0 +1,26 @@
+# Overrides for bare / indoor ground like the test hall: dirt floor, pebbles, cables,
+# cardboard, a paddling pool. ardupilot.launch.py loads this after params.yaml.
+# The summer (grass) model is still there: look_ground "auto" uses it whenever the
+# view is mostly vegetation, so the same file works outdoors in summer.
+safe_landing:
+  ros__parameters:
+    look_ground: auto               # summer on grass, bare on dirt / concrete / indoor floors
+    look_altitude_m: 5.0            # indoors: under the ceiling. The pilot hands over (GUIDED) at about this height
+    required_radius_m: 0.75         # SET FROM YOUR DRONE: half its diagonal plus a margin. 1.0 finds
+                                    # almost no spot on a cluttered floor; smaller is riskier
+    clearance_credit_m: 1.5
+    close_look_agl_m: 3.0           # stop at 3 m, look at the chosen spot again (a 4.5 cm rock is
+                                    # ~6 px from 10 m with a wide lens, far more from 3 m)
+    close_look_rock_texture_factor: 2.0   # the close look is more sensitive than the look from above
+    feel_enabled: false             # one ultrasonic cannot do the slope/bump spiral
+    failsafe_min_look_agl_m: 2.5    # link lost below this: LAND straight down, no looking
+    # Camera: OV5647 (confirmed by libcamera on the Pi), run by camera_ros at 640 x 480:
+    #   ros2 run camera_ros camera_node --ros-args -p width:=640 -p height:=480 \
+    #     -r '~/image_raw:=/landing/camera/image'
+    # These MUST match what camera_ros really sends, or every size in metres is wrong
+    # (rocks are judged in centimetres). 53.5 deg is the OV5647's full-sensor field of
+    # view; confirm it with a calibration (camera_calibration is installed on the Pi).
+    # At 640 px a 4.5 cm rock is ~3.5 px from 5 m; 1280 x 960 doubles that.
+    camera_width: 640
+    camera_height: 480
+    camera_hfov_deg: 53.5

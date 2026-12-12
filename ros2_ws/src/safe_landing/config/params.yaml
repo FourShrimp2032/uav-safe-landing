@@ -2,7 +2,9 @@
 # mission_x / mission_y and log_dir on top of these.
 safe_landing:
   ros__parameters:
-    auto_takeoff: true            # sim: the node arms and takes off. Real drone: false, pilot hands over in OFFBOARD
+    autopilot: px4                # "ardupilot" on the real drone: GUIDED / LAND / RTL instead of OFFBOARD / AUTO.LAND / AUTO.RTL
+    feel_enabled: true            # false = no slope/bump check (one rangefinder cannot do it): descend with the camera only, then LAND
+    auto_takeoff: true            # sim: the node arms and takes off. Real drone: false, pilot hands over in OFFBOARD / GUIDED
     use_mission_point: true       # false = land near wherever the drone is when it starts
     look_altitude_m: 10.0         # wide camera: ~25 x 14 m of ground at ~1.9 cm/px
     feel_start_agl_m: 5.0         # rangefinder check starts here
@@ -37,3 +39,23 @@ safe_landing:
     range_tilt_offset: [0.0, 0.0, -0.06]
     range_tilt_deg: 15.0
     range_timeout_s: 0.5
+    # ---- Link-loss failsafe -------------------------------------------------
+    # Lose the ground station or the joystick while armed and the node latches:
+    # it lands, and keeps landing even if the link comes back. Only a restart of
+    # this node clears it. A link is only watched after it has been heard once.
+    failsafe_enabled: true
+    failsafe_gcs_sysid: 255                  # MAVLink system id of the ground station
+    failsafe_gcs_timeout_s: 2.0              # no ground-station HEARTBEAT for this long = lost (0 = don't watch)
+    failsafe_mavlink_topic: /mavros/mavlink_source   # ros2 topic list | grep mavlink  (name differs between MAVROS versions)
+    failsafe_joystick_topic: ""              # sensor_msgs/Joy topic, if the joystick is a ROS joystick. "" = off
+    failsafe_joystick_timeout_s: 1.0
+    failsafe_mavlink_joystick_msgid: 0       # e.g. 69 (MANUAL_CONTROL) if the Pi sees it from the ground station. 0 = off
+    failsafe_mavlink_joystick_timeout_s: 1.0
+    failsafe_statustext_topic: /mavros/statustext/recv
+    failsafe_statustext_patterns: ["GCS Failsafe", "Radio Failsafe"]   # the autopilot's own verdict trips at once
+    failsafe_statustext_ignore: ["Cleared", "Clear"]
+    failsafe_min_look_agl_m: 4.0             # lower than this, don't look: just LAND
+    failsafe_guided_timeout_s: 1.5           # GUIDED refused this long (no position estimate): LAND instead
+    failsafe_engage_deadline_s: 2.0          # control thread silent this long after the latch: LAND from the watchdog thread
+    failsafe_retry_s: 0.3                    # how often the mode is re-requested while the pilot fights it
+    failsafe_period_ms: 10                   # watchdog tick
