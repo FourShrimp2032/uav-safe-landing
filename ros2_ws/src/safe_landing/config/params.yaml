@@ -58,4 +58,19 @@ safe_landing:
     failsafe_guided_timeout_s: 1.5           # GUIDED refused this long (no position estimate): LAND instead
     failsafe_engage_deadline_s: 2.0          # control thread silent this long after the latch: LAND from the watchdog thread
     failsafe_retry_s: 0.3                    # how often the mode is re-requested while the pilot fights it
+    failsafe_brake_first: true               # link lost: LOITER to a stop first, then search from there
+    failsafe_brake_stop_speed_mps: 0.3       # slower than this in LOITER = stopped
+    failsafe_brake_max_s: 8.0                # search anyway after this long in LOITER
+    failsafe_beep: true                      # buzzer on while the failsafe runs (ArduPilot aux function, off at disarm)
+    failsafe_beep_aux_function: 30           # 30 = Lost Vehicle Sound
+    target_stable_speed_mps: 0.2             # over the chosen spot this still ...
+    target_stable_s: 1.5                     # ... for this long before confirm and the vertical descent
+    failsafe_take_over_fc_land: true         # the flight controller's own link-loss LAND is taken over (brake, search)
+    failsafe_follow_fc_patterns: ["Battery", "battery", "EKF", "Crash", "Vibration", "Fence", "Terrain"]   # ... but after these, its LAND is followed
+    failsafe_fallback_radius_m: 0.45         # no spot this wide: the widest gap that still fits the drone (set from your drone)
+    search_moves: 4                          # nothing in view: fly to up to this many other viewpoints, same height
+    search_step_m: 1.0                       # each at most this far
+    search_radius_m: 2.0                     # all within this distance of where the search began
+    never_climb: false                       # true: a go-around looks again from where it is instead of climbing back up
+    allow_rtl: true                          # false: every fallback is LAND (indoors)
     failsafe_period_ms: 10                   # watchdog tick

@@ -119,7 +119,8 @@ void test_disabled_channel() {
 
 void test_mode_names() {
     ModeNames ardu = mode_names("ardupilot");
-    check(ardu.guided == "GUIDED" && ardu.land == "LAND" && ardu.rtl == "RTL",
+    check(ardu.guided == "GUIDED" && ardu.land == "LAND" && ardu.rtl == "RTL" &&
+              ardu.loiter == "LOITER",
           "ArduPilot mode names");
     ModeNames px4 = mode_names("px4");
     check(px4.guided == "OFFBOARD" && px4.land == "AUTO.LAND" && px4.rtl == "AUTO.RTL",
@@ -211,6 +212,55 @@ void test_statustext() {
     check(!statustext_is_failsafe("anything", {}, {}), "no patterns, no trips");
 }
 
+double write_of(const FcFailsafeCheck &c, const std::string &name, double none = -1.0) {
+    for (const FcParamWrite &w : c.writes) {
+        if (w.name == name) {
+            return w.value;
+        }
+    }
+    return none;
+}
+
+void test_fc_failsafe_params() {
+    // ArduCopter defaults: GCS failsafe off, radio failsafe RTL, FS_OPTIONS 0.
+    FcFailsafeCheck c = check_fc_failsafe(
+        {{"FS_GCS_ENABLE", 0}, {"FS_GCS_TIMEOUT", 5}, {"FS_THR_ENABLE", 1}, {"FS_OPTIONS", 0}}, 40.0);
+    check(c.missing.empty(), "defaults: nothing missing");
+    check(c.writes.size() == 4, "defaults: all four change");
+    check(write_of(c, "FS_GCS_ENABLE") == 5.0, "GCS failsafe -> Land");
+    check(write_of(c, "FS_GCS_TIMEOUT") == 40.0, "GCS timeout -> 40 s");
+    check(write_of(c, "FS_THR_ENABLE") == 3.0, "radio failsafe -> Land");
+    check(write_of(c, "FS_OPTIONS") == 12.0, "FS_OPTIONS -> 12");
+
+    // Already right: nothing to write (no writes on every boot).
+    c = check_fc_failsafe(
+        {{"FS_GCS_ENABLE", 5}, {"FS_GCS_TIMEOUT", 40.0000001}, {"FS_THR_ENABLE", 3}, {"FS_OPTIONS", 12}},
+        40.0);
+    check(c.writes.empty() && c.missing.empty(), "already set: no writes");
+
+    // Unrelated bits are kept (gripper = 32); the ones that skip landing are cleared.
+    c = check_fc_failsafe(
+        {{"FS_GCS_ENABLE", 5}, {"FS_GCS_TIMEOUT", 40}, {"FS_THR_ENABLE", 3},
+         {"FS_OPTIONS", 1 + 2 + 16 + 32}}, 40.0);
+    check(c.writes.size() == 1 && write_of(c, "FS_OPTIONS") == 32 + 12,
+          "FS_OPTIONS keeps bit 5, clears 0/1/4, sets 2/3");
+
+    // A parameter the firmware does not report is listed, not invented.
+    c = check_fc_failsafe({{"FS_GCS_ENABLE", 5}, {"FS_THR_ENABLE", 3}}, 40.0);
+    check(c.missing.size() == 2, "missing parameters are reported");
+    check(c.writes.empty(), "nothing written for missing parameters");
+
+    // Ground-station failsafe switched off: FS_GCS_ENABLE 0, timeout left alone.
+    c = check_fc_failsafe(
+        {{"FS_GCS_ENABLE", 5}, {"FS_GCS_TIMEOUT", 40}, {"FS_THR_ENABLE", 3}, {"FS_OPTIONS", 12}},
+        40.0, false);
+    check(c.writes.size() == 1 && write_of(c, "FS_GCS_ENABLE") == 0.0, "gcs off: FS_GCS_ENABLE -> 0");
+    c = check_fc_failsafe(
+        {{"FS_GCS_ENABLE", 0}, {"FS_GCS_TIMEOUT", 5}, {"FS_THR_ENABLE", 3}, {"FS_OPTIONS", 12}},
+        40.0, false);
+    check(c.writes.empty(), "gcs off: timeout not touched");
+}
+
 }  // namespace
 
 int main() {
@@ -225,6 +275,7 @@ int main() {
     test_enforce_mode();
     test_plan();
     test_statustext();
+    test_fc_failsafe_params();
     if (failures == 0) {
         std::cout << "All link failsafe tests passed\n";
     }
