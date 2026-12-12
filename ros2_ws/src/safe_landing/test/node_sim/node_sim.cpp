@@ -297,6 +297,9 @@ struct Fcu {
     std::vector<std::pair<double, std::string>> mode_log;  // (time, mode)
     std::vector<std::string> texts_out;                    // STATUSTEXT to send
     std::string crash;
+    // GUIDED_NOGPS: the last attitude target (FLU roll/pitch, ENU yaw) and thrust (climb rate)
+    double att_roll = 0.0, att_pitch = 0.0, att_yaw = 0.0, att_thrust = 0.5, att_time = -1e9;
+    double tilt_roll = 0.0, tilt_pitch = 0.0;   // what the frame is doing now (for the IMU)
 
     bool position_mode(const std::string &m) const {
         return m == "LOITER" || m == "GUIDED" || m == "RTL" || m == "POSHOLD";
@@ -384,6 +387,11 @@ struct Fcu {
             if (!guided_target && !hold) hold = p;
             want = hold_velocity(target, 2.0, 1.5, 1.0);
             yaw_want = guided_target ? guided_yaw : yaw;
+        } else if (mode == "GUIDED_NOGPS") {
+            bool fresh = now - att_time < 3.0;
+            double th = fresh ? att_thrust : 0.5;
+            want = cv::Vec3d(0, 0, th >= 0.5 ? (th - 0.5) / 0.5 * 2.5 : (th - 0.5) / 0.5 * 1.5);
+            yaw_want = fresh ? att_yaw : yaw;
         } else if (mode == "LAND") {
             want = cv::Vec3d(0, 0, -0.5);
             if (position_ok) {
@@ -398,8 +406,25 @@ struct Fcu {
                 want = hold_velocity(cv::Vec3d(0, 0, p[2]), 3.0, 1.5, 1.0);
             }
         }
-        // acceleration limits, wind
+        // Without a position estimate nothing holds the drone in place: it keeps drifting
+        // (air drag only), and in GUIDED_NOGPS the tilt it is given accelerates it.
+        bool free_horizontal = armed && !on_ground &&
+                               (mode == "GUIDED_NOGPS" ||
+                                ((mode == "LAND" || mode == "ALT_HOLD" || mode == "STABILIZE") &&
+                                 !position_ok && cv::norm(sticks_now) < 0.05));
+        tilt_roll = tilt_pitch = 0.0;
+        if (mode == "GUIDED_NOGPS" && now - att_time < 3.0) {
+            tilt_roll = att_roll;
+            tilt_pitch = att_pitch;
+        }
         for (int a = 0; a < 3; ++a) {
+            if (a < 2 && free_horizontal) {
+                double fwd = std::tan(tilt_pitch) * 9.8, lft = -std::tan(tilt_roll) * 9.8;
+                double acc = a == 0 ? fwd * std::cos(yaw) - lft * std::sin(yaw)
+                                    : fwd * std::sin(yaw) + lft * std::cos(yaw);
+                v[a] += (acc - 0.4 * v[a]) * dt;
+                continue;
+            }
             double limit = (a == 2 ? 2.5 : 3.0) * dt;
             v[a] += std::clamp(want[a] - v[a], -limit, limit);
         }
@@ -560,6 +585,10 @@ private:
         const std::string &f = s_.floor;
         if (f == "pool") {
             add_pool(floor_, 0.3, -0.2, 1.8);
+        } else if (f == "pool_middle") {
+            add_pool(floor_, 0.0, 0.0, 1.8);
+        } else if (f == "pool_ahead") {
+            add_pool(floor_, 1.6, 0.0, 1.8);
         } else if (f == "rocks") {
             add_rock(floor_, 0.1, 0.0, 0.06);
             add_rock(floor_, -0.4, 0.3, 0.05);
@@ -609,6 +638,16 @@ private:
                                                  1 - 2 * (q.y * q.y + q.z * q.z));
                 }
             });
+        fakeros::subscribe<mavros_msgs::msg::AttitudeTarget>(
+            "/mavros/setpoint_raw/attitude", [this](const mavros_msgs::msg::AttitudeTarget &m) {
+                const auto &q = m.orientation;
+                fcu_.att_roll = std::atan2(2 * (q.w * q.x + q.y * q.z), 1 - 2 * (q.x * q.x + q.y * q.y));
+                fcu_.att_pitch = std::asin(std::clamp(2 * (q.w * q.y - q.z * q.x), -1.0, 1.0));
+                fcu_.att_yaw = std::atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z));
+                fcu_.att_thrust = m.thrust;
+                fcu_.att_time = now();
+                if (takeover_t_ >= 0) max_thrust_ = std::max(max_thrust_, static_cast<double>(m.thrust));
+            });
         fakeros::subscribe<std_msgs::msg::String>("/landing/status", [this](const std_msgs::msg::String &m) {
             size_t a = m.data.find("\"state\": \"");
             if (a == std::string::npos) return;
@@ -643,6 +682,7 @@ private:
         hb->next = phase(rng_);   // heartbeats at 1 Hz, at a random phase
         fakeros::add_timer(0.5, [this] { publish_extended(); });
         fakeros::add_timer(1.0 / 30, [this] { publish_pose(); });
+        fakeros::add_timer(1.0 / 50, [this] { publish_imu(); });
         fakeros::add_timer(0.1, [this] { publish_range(); });
         fakeros::add_timer(1.0 / 7.5, [this] { publish_camera(); });
         fakeros::add_timer(1.0, [this] { publish_gcs_heartbeat(); });
@@ -794,7 +834,8 @@ private:
         }
         // after a latch: no pilot mode for long, LOITER only while braking
         if (result_.latch_t >= 0 && fcu_.armed && !fcu_.on_ground) {
-            bool pilot_mode = fcu_.mode != "LOITER" && fcu_.mode != "GUIDED" && fcu_.mode != "LAND";
+            bool pilot_mode = fcu_.mode != "LOITER" && fcu_.mode != "GUIDED" && fcu_.mode != "LAND" &&
+                              fcu_.mode != "GUIDED_NOGPS";
             if (pilot_mode) {
                 if (pilot_mode_since_ < 0) pilot_mode_since_ = t;
                 if (t - pilot_mode_since_ > 2.6 && !pilot_reported_) {
@@ -863,6 +904,9 @@ private:
                      Fcu::fixed1(takeover_ekf_z_) + " m");
             }
         }
+        if (max_thrust_ > 0.5 + 1e-6) {
+            fail("GUIDED_NOGPS thrust " + Fcu::fixed1(max_thrust_) + " (a climb) after the take-over");
+        }
         if (tripped) {
             // buzzer: on at the latch, off after the disarm
             bool on = false, off = false;
@@ -880,7 +924,8 @@ private:
             for (auto &r : mode_requests_) {
                 if (r.first >= result_.latch_t - 0.01) { first = r.second; break; }
             }
-            if (!first.empty() && first != "LOITER" && first != "LAND" && mode_at_latch_ != "LOITER") {
+            if (!first.empty() && first != "LOITER" && first != "LAND" && first != "GUIDED_NOGPS" &&
+                mode_at_latch_ != "LOITER") {
                 fail("first mode asked for after the latch was " + first + ", not LOITER");
             }
         }
@@ -906,7 +951,8 @@ private:
                 // (only where it could have looked: position estimate, camera, high enough)
                 bool could_look = s_.position_ok && s_.ekf_lost_after < 0 && !s_.camera_dead &&
                                   !s_.camera_dies_at_event && takeover_z_ >= 2.5 + 0.3 + Fcu::kGear;
-                if (nearest < 0.0 && (what == "pool" || what == "box") && could_look &&
+                bool blue_check = !s_.position_ok && !s_.camera_dead && takeover_z_ >= 1.0;
+                if (nearest < 0.0 && (what == "pool" || what == "box") && (could_look || (blue_check && what == "pool")) &&
                     open_floor_near(takeover_xy_, 2.0)) {
                     fail("forced LAND ended in/on a " + what + " although open floor was within 2 m");
                 }
@@ -969,7 +1015,20 @@ private:
         fakeros::publish("/mavros/extended_state", m);
     }
 
+    void publish_imu() {
+        sensor_msgs::msg::Imu m;
+        double r = fcu_.tilt_roll, p = fcu_.tilt_pitch, y = fcu_.yaw;
+        double cr = std::cos(r / 2), sr = std::sin(r / 2), cp = std::cos(p / 2), sp = std::sin(p / 2);
+        double cy = std::cos(y / 2), sy = std::sin(y / 2);
+        m.orientation.w = cr * cp * cy + sr * sp * sy;
+        m.orientation.x = sr * cp * cy - cr * sp * sy;
+        m.orientation.y = cr * sp * cy + sr * cp * sy;
+        m.orientation.z = cr * cp * sy - sr * sp * cy;
+        fakeros::publish("/mavros/imu/data", m);
+    }
+
     void publish_pose() {
+        if (!fcu_.position_ok) return;   // no position estimate: MAVROS publishes no local position
         std::normal_distribution<double> noise(0.0, 0.01);
         geometry_msgs::msg::PoseStamped m;
         m.header.frame_id = "map";
@@ -1061,6 +1120,7 @@ private:
     double event_z_ = 0;
     double takeover_t_ = -1, takeover_z_ = 0, takeover_vz_ = 0, takeover_ekf_z_ = 0;
     double max_setpoint_z_ = -1e9;
+    double max_thrust_ = 0.0;
     bool climb_reported_ = false, rtl_reported_ = false, pilot_reported_ = false, loiter_reported_ = false;
     double pilot_mode_since_ = -1, loiter_since_ = -1;
     std::optional<cv::Vec2d> descend_xy_;
@@ -1322,6 +1382,59 @@ std::vector<Settings> scenarios() {
         s.start_alt = 2.5;
         s.ceiling = 3.3;
         s.expect_trip = false;
+        add(s);
+    }
+    // T. no position estimate (indoors, no GPS): GUIDED_NOGPS, never climb, keep off the pool
+    for (std::string f : {"pool", "pool_middle"}) {
+        for (double h : {1.5, 2.5, 3.5}) {
+            Settings s;
+            s.name = "NO POSITION, floor " + f + ", radio lost at " + fx(h) + " m";
+            s.position_ok = false;
+            s.pilot_mode = "ALT_HOLD";
+            s.floor = f;
+            s.start_alt = h;
+            s.ceiling = h + 0.6;
+            add(s);
+        }
+    }
+    {
+        Settings s;
+        s.name = "NO POSITION, drifting 0.6 m/s toward the pool, radio lost at 2.5 m";
+        s.position_ok = false;
+        s.pilot_mode = "ALT_HOLD";
+        s.floor = "pool_ahead";
+        s.cruise = cv::Vec2d(0.6, 0);
+        s.start_alt = 2.5;
+        add(s);
+        s.name = "NO POSITION, plain floor, radio lost at 2 m";
+        s.floor = "plain";
+        s.cruise = cv::Vec2d(0, 0);
+        s.start_alt = 2.0;
+        add(s);
+        s.name = "NO POSITION, pool below, rangefinder dead, radio lost at 2.5 m";
+        s.floor = "pool";
+        s.range_fault = RangeFault::Dead;
+        s.start_alt = 2.5;
+        add(s);
+        s.name = "NO POSITION, climbing 0.8 m/s at the loss, 0.9 m under the ceiling";
+        s.range_fault = RangeFault::None;
+        s.floor = "plain";
+        s.start_alt = 2.0;
+        s.climb_at_event = 0.8;
+        s.ceiling = 2.9;
+        add(s);
+        s.name = "NO POSITION, pool below, radio back after 3 s, pilot flips STABILIZE/RTL";
+        s.climb_at_event = 0.0;
+        s.ceiling = 6.0;
+        s.floor = "pool";
+        s.start_alt = 2.5;
+        s.restore_after = 3.0;
+        s.fight = {"STABILIZE", "RTL"};
+        add(s);
+        s.name = "NO POSITION, pool below, camera dead, radio lost at 2.5 m";
+        s.restore_after = -1;
+        s.fight.clear();
+        s.camera_dead = true;
         add(s);
     }
     // Q. failsafes of another kind: the node follows the flight controller's LAND

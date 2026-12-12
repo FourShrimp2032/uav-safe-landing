@@ -71,6 +71,20 @@ safe_landing:
     search_moves: 4                          # nothing in view: fly to up to this many other viewpoints, same height
     search_step_m: 1.0                       # each at most this far
     search_radius_m: 2.0                     # all within this distance of where the search began
+    nopos_enabled: true                      # link lost without a position estimate: GUIDED_NOGPS landing that keeps off blue
+    nopos_mode: GUIDED_NOGPS
+    nopos_tilt_deg: 6.0                      # tilt used to move away from blue
+    nopos_push_s: 1.0                        # ... for this long, then the other way for nopos_brake_s, then level
+    nopos_brake_s: 0.6
+    nopos_settle_s: 1.5
+    nopos_descend_thrust: 0.35               # climb-rate thrust while descending (0.5 = hold; never above 0.5)
+    nopos_land_below_m: 0.8                  # rangefinder below this: LAND for the touchdown
+    nopos_max_dodges: 6
+    blue_fraction: 0.03                      # this much blue in the landing circle = do not land there
+    blue_hue_min: 95                         # OpenCV HSV (hue 0-180)
+    blue_hue_max: 130
+    blue_sat_min: 90
+    blue_val_min: 60
     never_climb: false                       # true: a go-around looks again from where it is instead of climbing back up
     allow_rtl: true                          # false: every fallback is LAND (indoors)
     failsafe_period_ms: 10                   # watchdog tick

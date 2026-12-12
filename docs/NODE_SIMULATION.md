@@ -33,7 +33,10 @@ measures real time).
 7. A forced straight-down landing does not end in the pool or on a box when the node could have
    looked (position estimate, camera, high enough) and open floor was within 2 m.
 8. After a battery failsafe the node asks for nothing but LAND.
-9. No latch without a real link loss, and none before it.
+9. In `GUIDED_NOGPS` the thrust (a climb rate) is never above 0.5: no climb asked for.
+10. Without a position estimate, with a camera, from 1 m or higher: it does not land in the pool
+    when open floor was within 2 m.
+11. No latch without a real link loss, and none before it.
 
 ## Scenarios
 
@@ -57,6 +60,7 @@ measures real time).
 | node (re)started in the air, then radio lost; also with the rangefinder dead | 2 |
 | Pi-speed computer: three floors, a pilot fighting with RTL, the GUIDED hand-over under a low ceiling | 5 |
 | battery failsafe 0.5, 6, 12 s into the link-loss failsafe | 3 |
+| **no position estimate** (no local position published, as on the drone now): pool at the edge and in the middle at 1.5, 2.5, 3.5 m; drifting toward the pool; plain floor; rangefinder dead; climbing under a low ceiling; pilot fighting; camera dead | 12 |
 | radio lost while armed on the ground | 1 |
 | **random** (`--fuzz N`): height, ceiling, mode, speed and direction, climb, which link, rangefinder fault, floor, camera, position estimate, drift, push, mode-change delay, link coming back with a fighting pilot | N |
 
@@ -67,11 +71,14 @@ Run on 12 December 2026 (x86 cloud machine):
 | Code | Fixed scenarios (105) | Random scenarios |
 |---|---|---|
 | version that crashed (commit 7b7caab) | 95 pass, **10 fail**: 5 hit the ceiling (all the pilot's GUIDED hand-overs at 2.5 to 3.5 m and over clutter: the node asked for 4.6 to 4.8 m, the 5 m look height), plus RTL as a fallback indoors | not run |
-| this version | **105 pass** | **204 of 204 pass** (the 300-run was stopped at 204 for time) |
+| before the no-position landing | 105 pass | 204 of 204 pass (the 300-run was stopped at 204 for time) |
+| this version (no-position landing, STATUSTEXT fix) | **117 pass** | **100 of 100 pass** |
 
-With this version the largest climb above the take-over height in any scenario is 0.12 m (the
-pilot selecting RTL again and again after the link is back; the node switches it back within
-about 0.4 s). Without that, 0.08 m (momentum when the link goes while climbing).
+The largest climb above the take-over height in any scenario is 0.22 m: the pilot flipping to
+RTL after the link is back, with the node running at Pi speed (it switches the mode back within
+about 0.4 s). The next largest, 0.19 m, is momentum when the link goes while climbing at 1 m/s.
+Without a position estimate, with the pool below the drone (edge or middle, 1.5 to 3.5 m), it
+moved off the blue and landed beside the pool in every scenario.
 
 The crash video (IMG_3438) shows more than a climb: the drone travels far across the hall at
 height, past the safety net, and comes down behind it. A drift that large is what a wrong
@@ -101,5 +108,8 @@ bash ros2_ws/src/safe_landing/test/node_sim/build.sh [path/to/landing_node.cpp] 
   replace a careful hover test.
 - Walls, pillars and people are not in it. The search moves at most 2 m from where the drone
   stopped and toward open floor in the picture, but the camera only sees the floor.
+- ROS quality-of-service settings are not modelled. That is how the first real flight's bug was
+  missed: the node's STATUSTEXT subscription was "reliable" and MAVROS publishes it "best
+  effort", so on the drone the node never heard "Radio Failsafe" (fixed; the log said so).
 - How the ground station and the joystick really reach the drone, and whether the Pi sees the
   ground station's heartbeat, is still to be checked on the bench.

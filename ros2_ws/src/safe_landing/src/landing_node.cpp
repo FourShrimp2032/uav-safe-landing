@@ -21,6 +21,7 @@
 
 #include <cv_bridge/cv_bridge.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
+#include <mavros_msgs/msg/attitude_target.hpp>
 #include <mavros_msgs/msg/extended_state.hpp>
 #include <mavros_msgs/msg/mavlink.hpp>
 #include <mavros_msgs/msg/status_text.hpp>
@@ -31,6 +32,7 @@
 #include <opencv2/imgproc.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/image.hpp>
+#include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/joy.hpp>
 #include <sensor_msgs/msg/laser_scan.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
@@ -50,7 +52,8 @@ namespace {
 enum class State {
     WaitFcu, Takeoff, WaitOffboard, GotoMission, Look, Move, Confirm,
     Descend, Land, GoAround, Rtl, ForcedLand, Done,
-    Brake   // link lost: stop in LOITER first, then search from where it stopped
+    Brake,      // link lost: stop in LOITER first, then search from where it stopped
+    NoPosLand   // link lost and no position estimate: GUIDED_NOGPS, keep off blue, descend
 };
 
 const char *state_name(State state) {
@@ -69,6 +72,7 @@ const char *state_name(State state) {
         case State::ForcedLand: return "FORCED_LAND";
         case State::Done: return "DONE";
         case State::Brake: return "BRAKE";
+        case State::NoPosLand: return "NOPOS_LAND";
     }
     return "UNKNOWN";
 }
@@ -207,6 +211,16 @@ private:
     void start_failsafe_plan(const std::string &why);
     void update_speed();
     void beep(bool on);
+    void land_without_position(const std::string &why);
+    void nopos_land();
+    void on_imu(sensor_msgs::msg::Imu::ConstSharedPtr message);
+    struct BlueCheck {
+        bool fresh = false;      // a picture from the last second
+        bool blocked = false;    // blue under the landing circle
+        double fraction = 0.0;
+        cv::Point2d away;        // unit vector in local ENU, away from the blue
+    };
+    BlueCheck check_blue(double height) const;
     double cap_z(double z) const;
     void send_mode(const std::string &mode, double now);
     void set_ceiling(const std::string &why);
@@ -376,6 +390,38 @@ private:
     int range_disagree_ = 0;
     int range_agree_ = 0;
     bool other_failsafe_handled_ = false;
+    // --- link lost without a position estimate (indoors, no GPS / optical flow) ---
+    // GUIDED_NOGPS with attitude targets; thrust is a climb rate (0.5 = hold height), and it
+    // is never above 0.5, so the drone never climbs. Blue under the landing circle (the
+    // pool) makes it hold height and tilt away, then level and look again.
+    bool nopos_enabled_ = true;
+    std::string nopos_mode_ = "GUIDED_NOGPS";
+    double nopos_tilt_rad_ = 6.0 * CV_PI / 180.0;
+    double nopos_push_s_ = 1.0;
+    double nopos_brake_s_ = 0.6;
+    double nopos_settle_s_ = 1.5;
+    double nopos_descend_thrust_ = 0.35;
+    double nopos_land_below_m_ = 0.8;
+    int nopos_max_dodges_ = 6;
+    double blue_fraction_ = 0.03;
+    int blue_hue_min_ = 95;
+    int blue_hue_max_ = 130;
+    int blue_sat_min_ = 90;
+    int blue_val_min_ = 60;
+    enum class NoPosPhase { Check, Push, Brake, Settle, Descend };
+    NoPosPhase nopos_phase_ = NoPosPhase::Check;
+    double nopos_phase_until_ = 0.0;
+    double nopos_check_after_ = 0.0;
+    int nopos_dodges_ = 0;
+    cv::Point2d nopos_push_dir_;
+    double nopos_wanted_since_ = -1e9;
+    std::optional<double> raw_range_;
+    double raw_range_time_ = -1e9;
+    std::optional<Rotation> imu_rotation_;
+    double imu_time_ = -1e9;
+    std::atomic<bool> have_position_{false};
+    rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
+    rclcpp::Publisher<mavros_msgs::msg::AttitudeTarget>::SharedPtr attitude_pub_;
     bool allow_rtl_ = true;            // false indoors: every fallback is LAND here
     bool never_climb_ = false;         // go-around looks again from the current height
     // The flight controller lands by itself on a lost link (FS_THR_ENABLE / FS_GCS_ENABLE
@@ -557,6 +603,20 @@ SafeLandingNode::SafeLandingNode()
     allow_rtl_ = declare_parameter<bool>("allow_rtl", true);
     never_climb_ = declare_parameter<bool>("never_climb", false);
     fallback_radius_ = declare_parameter<double>("failsafe_fallback_radius_m", 0.45);
+    nopos_enabled_ = declare_parameter<bool>("nopos_enabled", true);
+    nopos_mode_ = declare_parameter<std::string>("nopos_mode", "GUIDED_NOGPS");
+    nopos_tilt_rad_ = declare_parameter<double>("nopos_tilt_deg", 6.0) * CV_PI / 180.0;
+    nopos_push_s_ = declare_parameter<double>("nopos_push_s", 1.0);
+    nopos_brake_s_ = declare_parameter<double>("nopos_brake_s", 0.6);
+    nopos_settle_s_ = declare_parameter<double>("nopos_settle_s", 1.5);
+    nopos_descend_thrust_ = std::min(0.5, declare_parameter<double>("nopos_descend_thrust", 0.35));
+    nopos_land_below_m_ = declare_parameter<double>("nopos_land_below_m", 0.8);
+    nopos_max_dodges_ = declare_parameter<int>("nopos_max_dodges", 6);
+    blue_fraction_ = declare_parameter<double>("blue_fraction", 0.03);
+    blue_hue_min_ = declare_parameter<int>("blue_hue_min", 95);
+    blue_hue_max_ = declare_parameter<int>("blue_hue_max", 130);
+    blue_sat_min_ = declare_parameter<int>("blue_sat_min", 90);
+    blue_val_min_ = declare_parameter<int>("blue_val_min", 60);
     max_search_moves_ = declare_parameter<int>("search_moves", 4);
     search_step_m_ = declare_parameter<double>("search_step_m", 1.0);
     search_radius_m_ = declare_parameter<double>("search_radius_m", 2.0);
@@ -619,8 +679,11 @@ SafeLandingNode::SafeLandingNode()
                 std::bind(&SafeLandingNode::on_joystick, this, std::placeholders::_1),
                 fast_options);
         }
+        // Best effort: MAVROS publishes STATUSTEXT best effort, and a reliable subscription
+        // gets nothing from it ("incompatible QoS" in the log). Best effort also takes a
+        // reliable publisher.
         statustext_sub_ = create_subscription<mavros_msgs::msg::StatusText>(
-            statustext_topic, 50,
+            statustext_topic, rclcpp::QoS(50).best_effort(),
             std::bind(&SafeLandingNode::on_statustext, this, std::placeholders::_1),
             fast_options);
         failsafe_pub_ = create_publisher<std_msgs::msg::String>(
@@ -652,6 +715,11 @@ SafeLandingNode::SafeLandingNode()
         "/landing/debug/feel_points", 2);
     arm_client_ = create_client<mavros_msgs::srv::CommandBool>("/mavros/cmd/arming");
     mode_client_ = create_client<mavros_msgs::srv::SetMode>("/mavros/set_mode");
+    attitude_pub_ = create_publisher<mavros_msgs::msg::AttitudeTarget>(
+        "/mavros/setpoint_raw/attitude", 10);
+    imu_sub_ = create_subscription<sensor_msgs::msg::Imu>(
+        "/mavros/imu/data", rclcpp::SensorDataQoS(),
+        std::bind(&SafeLandingNode::on_imu, this, std::placeholders::_1));
     command_client_ = create_client<mavros_msgs::srv::CommandLong>("/mavros/cmd/command");
 
     std::filesystem::create_directories(log_dir_);
@@ -783,6 +851,7 @@ void SafeLandingNode::on_pose(geometry_msgs::msg::PoseStamped::ConstSharedPtr me
     const auto &orientation = message->pose.orientation;
     position_ = Point3(position.x, position.y, position.z);
     rotation_ = quat_to_rot(orientation.x, orientation.y, orientation.z, orientation.w);
+    have_position_ = true;
     if (!home_z_) {
         home_z_ = position.z;
         ground_z_ = position.z;
@@ -795,6 +864,10 @@ void SafeLandingNode::on_pose(geometry_msgs::msg::PoseStamped::ConstSharedPtr me
 void SafeLandingNode::on_down(sensor_msgs::msg::LaserScan::ConstSharedPtr message) {
     last_down_ = now_seconds();
     std::optional<double> range = valid_range(*message);
+    if (range) {
+        raw_range_ = *range;   // straight down, also without a position estimate
+        raw_range_time_ = now_seconds();
+    }
     if (!range || !position_) {
         down_hit_.reset();
         return;
@@ -847,9 +920,6 @@ void SafeLandingNode::on_tilt(sensor_msgs::msg::LaserScan::ConstSharedPtr messag
 }
 
 void SafeLandingNode::on_image(sensor_msgs::msg::Image::ConstSharedPtr message) {
-    if (!position_) {
-        return;
-    }
     try {
         image_ = cv_bridge::toCvCopy(message, "bgr8")->image;
     } catch (const cv_bridge::Exception &error) {
@@ -857,6 +927,9 @@ void SafeLandingNode::on_image(sensor_msgs::msg::Image::ConstSharedPtr message) 
         return;
     }
     image_time_ = now_seconds();
+    if (!position_) {
+        return;   // the blue check (no position) needs only the picture
+    }
     image_pose_ = ImagePose{rotation_, *position_};
     double height = agl();
     bool watching = (is_offboard_state(state_) && height > final_agl_) ||
@@ -968,6 +1041,7 @@ void SafeLandingNode::step() {
         case State::Rtl: rtl(); break;
         case State::ForcedLand: forced_land(); break;
         case State::Brake: brake(); break;
+        case State::NoPosLand: nopos_land(); break;
         case State::Done: break;
     }
     enforce_failsafe_mode();
@@ -1552,9 +1626,12 @@ void SafeLandingNode::fast_tick() {
         return;
     }
     bool overdue = now - watchdog_->latched_at() > engage_deadline_;
-    const std::string &wanted = (overdue || fc_other_failsafe_)
-                                    ? modes_.land
-                                    : (brake_first_ ? modes_.loiter : modes_.guided);
+    const std::string &wanted =
+        (overdue || fc_other_failsafe_)
+            ? modes_.land
+            : (!have_position_ && nopos_enabled_ && autopilot_ == "ardupilot")
+                  ? nopos_mode_
+                  : (brake_first_ ? modes_.loiter : modes_.guided);
     // The mode seen here comes with the 1 Hz heartbeat and may be a second old (the
     // flight controller may already have switched to LAND): ask once regardless.
     if (fcu.mode == wanted && first_request_sent_) {
@@ -1610,6 +1687,11 @@ void SafeLandingNode::engage_failsafe() {
         return;
     }
     failsafe_why_ = "LINK LOST (" + reason + ")";
+    if (!position_) {
+        land_without_position(failsafe_why_ + ": no position estimate");
+        control_engaged_ = true;
+        return;
+    }
     if (brake_first_) {
         // Stop first: LOITER brakes the way the pilot is used to and holds where it
         // stops. The search starts from there (brake()).
@@ -1650,7 +1732,7 @@ void SafeLandingNode::update_speed() {
 
 void SafeLandingNode::brake() {
     if (!position_) {
-        change_state(State::ForcedLand, failsafe_why_ + ": no position estimate, landing here");
+        land_without_position(failsafe_why_ + ": no position estimate");
         return;
     }
     setpoint_ = cv::Vec4d((*position_)[0], (*position_)[1], (*position_)[2], yaw());
@@ -1730,7 +1812,19 @@ void SafeLandingNode::enforce_failsafe_mode() {
     // mode is asked for every retry_period_ even when it already looks right; asking for
     // the mode the vehicle is in changes nothing.
     std::string wanted;
-    if (state_ == State::Brake) {
+    if (state_ == State::NoPosLand) {
+        if (fcu_.mode == modes_.land && follow_fc_land()) {
+            change_state(State::ForcedLand, "link lost and the vehicle is landing: following");
+            return;
+        }
+        if (fcu_.mode == nopos_mode_) {
+            nopos_wanted_since_ = now;
+        } else if (now - nopos_wanted_since_ > guided_timeout_ + 1.0) {
+            change_state(State::ForcedLand, nopos_mode_ + " was refused: landing straight down");
+            return;
+        }
+        wanted = nopos_mode_;
+    } else if (state_ == State::Brake) {
         if (fcu_.mode == modes_.land && follow_fc_land()) {
             change_state(State::ForcedLand, "link lost and the vehicle is landing: following");
             return;
@@ -1738,9 +1832,8 @@ void SafeLandingNode::enforce_failsafe_mode() {
         if (fcu_.mode == modes_.loiter) {
             brake_wanted_since_ = now;
         } else if (now - brake_wanted_since_ > guided_timeout_) {
-            change_state(State::ForcedLand, "link lost and " + modes_.loiter +
-                         " was refused for " + fixed(now - brake_wanted_since_, 1) +
-                         " s: landing here");
+            land_without_position("link lost and " + modes_.loiter + " was refused for " +
+                                  fixed(now - brake_wanted_since_, 1) + " s");
             return;
         }
         wanted = modes_.loiter;
@@ -1900,6 +1993,178 @@ void SafeLandingNode::set_ceiling(const std::string &why) {
     }
 }
 
+void SafeLandingNode::on_imu(sensor_msgs::msg::Imu::ConstSharedPtr message) {
+    const auto &q = message->orientation;
+    imu_rotation_ = quat_to_rot(q.x, q.y, q.z, q.w);
+    imu_time_ = now_seconds();
+}
+
+void SafeLandingNode::land_without_position(const std::string &why) {
+    if (!nopos_enabled_ || autopilot_ != "ardupilot") {
+        change_state(State::ForcedLand, why + ", landing here");
+        return;
+    }
+    nopos_phase_ = NoPosPhase::Check;
+    nopos_check_after_ = now_seconds() + 0.5;
+    nopos_dodges_ = 0;
+    nopos_wanted_since_ = now_seconds();
+    change_state(State::NoPosLand, why + ": " + nopos_mode_ +
+                 ", hold height, keep off blue, then straight down");
+}
+
+SafeLandingNode::BlueCheck SafeLandingNode::check_blue(double height) const {
+    BlueCheck out;
+    if (image_.empty() || now_seconds() - image_time_ > 1.0) {
+        return out;
+    }
+    out.fresh = true;
+    Rotation rotation = imu_rotation_ ? *imu_rotation_ : Rotation::eye();
+    Point3 above(0.0, 0.0, std::isfinite(height) ? height : 2.0);
+    // the floor straight below, and the landing circle around it, in the picture
+    cv::Point2d below(image_.cols / 2.0, image_.rows / 2.0);
+    if (auto uv = camera_.ground_to_pixel(0.0, 0.0, 0.0, rotation, above)) {
+        below = *uv;
+    }
+    double radius_px = std::isfinite(height)
+                           ? look_params_.required_radius_m / camera_.gsd(std::max(height, 0.3))
+                           : 0.25 * image_.cols;
+    radius_px = std::clamp(radius_px, 8.0, 0.45 * std::min(image_.cols, image_.rows));
+    cv::Mat hsv;
+    cv::cvtColor(image_, hsv, cv::COLOR_BGR2HSV);
+    cv::Mat1b blue;
+    cv::inRange(hsv, cv::Scalar(blue_hue_min_, blue_sat_min_, blue_val_min_),
+                cv::Scalar(blue_hue_max_, 255, 255), blue);
+    cv::Mat1b circle = cv::Mat1b::zeros(blue.size());
+    cv::circle(circle, below, static_cast<int>(radius_px), cv::Scalar(255), -1);
+    int area = cv::countNonZero(circle);
+    cv::Mat1b inside;
+    cv::bitwise_and(blue, circle, inside);
+    out.fraction = area > 0 ? static_cast<double>(cv::countNonZero(inside)) / area : 0.0;
+    out.blocked = out.fraction > blue_fraction_;
+    if (!out.blocked) {
+        return out;
+    }
+    // which way is away: from the middle of the blue near the circle, through the drone
+    cv::Mat1b near = cv::Mat1b::zeros(blue.size());
+    cv::circle(near, below, static_cast<int>(2.0 * radius_px), cv::Scalar(255), -1);
+    cv::bitwise_and(blue, near, near);
+    cv::Moments m = cv::moments(near, true);
+    cv::Point2d away(1.0, 0.0);
+    if (m.m00 > 0.0) {
+        cv::Point2d centre(m.m10 / m.m00, m.m01 / m.m00);
+        auto ground = camera_.pixel_to_ground(centre.x, centre.y, rotation, above, 0.0);
+        if (ground && cv::norm(*ground) > 1e-3) {
+            away = -*ground / cv::norm(*ground);
+        }
+    }
+    out.away = away;
+    return out;
+}
+
+void SafeLandingNode::nopos_land() {
+    double now = now_seconds();
+    if (!imu_rotation_ || now - imu_time_ > 1.0) {
+        change_state(State::ForcedLand, "no attitude from the flight controller: landing straight down");
+        return;
+    }
+    double height = (raw_range_ && now - raw_range_time_ < range_timeout_)
+                        ? *raw_range_ : std::numeric_limits<double>::quiet_NaN();
+    double heading = rot_yaw(*imu_rotation_);
+    cv::Point2d tilt_dir(0.0, 0.0);   // local ENU, unit or zero
+    double tilt = 0.0;
+    double thrust = 0.5;              // climb rate: 0.5 = hold height, below = descend
+    BlueCheck blue;
+    switch (nopos_phase_) {
+        case NoPosPhase::Check:
+            if (now < nopos_check_after_) {
+                break;
+            }
+            blue = check_blue(height);
+            if (!blue.fresh) {
+                if (now - nopos_check_after_ > 2.0) {
+                    RCLCPP_WARN(get_logger(), "no picture from the camera: going down without the blue check");
+                    nopos_phase_ = NoPosPhase::Descend;
+                }
+                break;   // wait for a picture, holding height
+            }
+            if (blue.blocked && nopos_dodges_ < nopos_max_dodges_) {
+                ++nopos_dodges_;
+                nopos_push_dir_ = blue.away;
+                nopos_phase_ = NoPosPhase::Push;
+                nopos_phase_until_ = now + nopos_push_s_;
+                RCLCPP_WARN(get_logger(), "blue under the landing circle (%.0f %%): moving away "
+                            "(%.2f, %.2f), try %d", 100.0 * blue.fraction, blue.away.x,
+                            blue.away.y, nopos_dodges_);
+            } else {
+                if (blue.blocked) {
+                    RCLCPP_WARN(get_logger(), "still blue after %d tries: going down anyway",
+                                nopos_dodges_);
+                }
+                nopos_phase_ = NoPosPhase::Descend;
+            }
+            break;
+        case NoPosPhase::Push:
+            tilt_dir = nopos_push_dir_;
+            tilt = nopos_tilt_rad_;
+            if (now >= nopos_phase_until_) {
+                nopos_phase_ = NoPosPhase::Brake;
+                nopos_phase_until_ = now + nopos_brake_s_;
+            }
+            break;
+        case NoPosPhase::Brake:
+            tilt_dir = -nopos_push_dir_;   // the same tilt the other way, shorter: stops most of it
+            tilt = nopos_tilt_rad_;
+            if (now >= nopos_phase_until_) {
+                nopos_phase_ = NoPosPhase::Settle;
+                nopos_phase_until_ = now + nopos_settle_s_;
+            }
+            break;
+        case NoPosPhase::Settle:
+            if (now >= nopos_phase_until_) {
+                nopos_phase_ = NoPosPhase::Check;
+                nopos_check_after_ = now;
+            }
+            break;
+        case NoPosPhase::Descend:
+            blue = check_blue(height);
+            if (blue.fresh && blue.blocked && nopos_dodges_ < nopos_max_dodges_ &&
+                !(std::isfinite(height) && height < nopos_land_below_m_ + 0.4)) {
+                nopos_phase_ = NoPosPhase::Check;   // blue came into the circle: stop and look
+                nopos_check_after_ = now + 0.3;
+                break;
+            }
+            thrust = nopos_descend_thrust_;
+            if (!std::isfinite(height) || height < nopos_land_below_m_) {
+                // the last part (or without a rangefinder, all of it) in LAND
+                change_state(State::ForcedLand, std::isfinite(height)
+                                                    ? "low: LAND for the touchdown"
+                                                    : "no rangefinder: LAND from here");
+                return;
+            }
+            break;
+    }
+    // attitude: level, or tilted toward tilt_dir; yaw kept
+    double forward = tilt_dir.x * std::cos(heading) + tilt_dir.y * std::sin(heading);
+    double left = -tilt_dir.x * std::sin(heading) + tilt_dir.y * std::cos(heading);
+    double pitch = tilt * forward;   // FLU: positive pitch = nose down = forward
+    double roll = -tilt * left;      // FLU: negative roll = left side down = left
+    double cr = std::cos(roll / 2), sr = std::sin(roll / 2);
+    double cp = std::cos(pitch / 2), sp = std::sin(pitch / 2);
+    double cy = std::cos(heading / 2), sy = std::sin(heading / 2);
+    mavros_msgs::msg::AttitudeTarget target;
+    target.header.stamp = get_clock()->now();
+    target.header.frame_id = "base_link";
+    target.type_mask = mavros_msgs::msg::AttitudeTarget::IGNORE_ROLL_RATE |
+                       mavros_msgs::msg::AttitudeTarget::IGNORE_PITCH_RATE |
+                       mavros_msgs::msg::AttitudeTarget::IGNORE_YAW_RATE;
+    target.orientation.w = cr * cp * cy + sr * sp * sy;
+    target.orientation.x = sr * cp * cy - cr * sp * sy;
+    target.orientation.y = cr * sp * cy + sr * cp * sy;
+    target.orientation.z = cr * cp * sy - sr * sp * cy;
+    target.thrust = static_cast<float>(std::min(thrust, 0.5));   // never a climb
+    attitude_pub_->publish(target);
+}
+
 void SafeLandingNode::beep(bool on) {
     // ArduPilot aux function 30 (Lost Vehicle Sound) through MAV_CMD_DO_AUX_FUNCTION
     // (218): switch high = loud repeating tone on the flight controller's buzzer, low = off.
@@ -2055,6 +2320,16 @@ void SafeLandingNode::finish(const std::string &outcome) {
 
 void SafeLandingNode::log_row() {
     if (!position_) {
+        // no position estimate: the status still goes out, the CSV gets the state
+        csv_ << fixed(now_seconds(), 2) << ',' << state_name(state_)
+             << ",nan,nan,nan,nan," << (raw_range_ ? fixed(*raw_range_, 2) : "nan")
+             << ",nan,nan,,,,," << moving_world_.size() << ',' << camera_ok() << ",0,"
+             << fcu_.mode << ',' << fcu_.armed << ',' << failsafe_latched_.load() << '\n';
+        std_msgs::msg::String status;
+        status.data = "{\"state\": " + json_string(state_name(state_)) +
+                      ", \"agl\": null, \"failsafe\": " +
+                      (failsafe_latched_ ? "true" : "false") + "}";
+        status_pub_->publish(status);
         return;
     }
     const FeelResult *result = state_ == State::Descend && feel_result_

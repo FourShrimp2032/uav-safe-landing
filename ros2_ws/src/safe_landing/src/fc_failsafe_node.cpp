@@ -27,7 +27,7 @@ using safe_landing::FcFailsafeCheck;
 using safe_landing::check_fc_failsafe;
 
 const std::vector<std::string> kNames = {"FS_GCS_ENABLE", "FS_GCS_TIMEOUT", "FS_THR_ENABLE",
-                                         "FS_OPTIONS"};
+                                         "FS_OPTIONS", "GUID_OPTIONS"};
 
 std::string format_value(double value) {
     std::ostringstream out;

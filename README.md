@@ -47,8 +47,15 @@ own "GCS Failsafe" / "Radio Failsafe" messages. On a loss while armed it **latch
    down** (only the height changes). No spot as wide as `required_radius_m`: the widest gap that
    still fits the drone. Nothing in view: up to 4 moves of up to 1 m (within 2 m) toward open
    floor, then back over the most open floor seen to land there.
-4. Below 2.5 m above the floor (indoors), without a camera, without a height or without a
-   position estimate: `LAND` straight down.
+4. Below 2.5 m above the floor (indoors), without a camera or without a height: `LAND`
+   straight down.
+5. **No position estimate** (indoors without GPS or optical flow, which is the case on the
+   drone now): `GUIDED_NOGPS`. The flight controller holds height with its barometer, and the Pi
+   only ever sends "hold height" or "go down" (thrust as a climb rate, never above 0.5), so it
+   never climbs. If the camera sees blue in the landing circle below (the pool), it holds
+   height, tilts 6° away for 1 s, the other way for 0.6 s to stop, levels, and looks again (up
+   to 6 times). Clear: it descends, and switches to `LAND` below 0.8 m. Without a rangefinder,
+   `LAND` once clear; without a camera, straight down. Without a position it still drifts.
 
 **It never climbs** once it has taken over (link loss, or the pilot's hand-over to `GUIDED`):
 every setpoint is clamped to the height at that moment, and lowered further if the rangefinder

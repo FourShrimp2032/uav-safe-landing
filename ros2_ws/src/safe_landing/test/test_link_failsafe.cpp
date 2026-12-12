@@ -259,6 +259,12 @@ void test_fc_failsafe_params() {
         {{"FS_GCS_ENABLE", 0}, {"FS_GCS_TIMEOUT", 5}, {"FS_THR_ENABLE", 3}, {"FS_OPTIONS", 12}},
         40.0, false);
     check(c.writes.empty(), "gcs off: timeout not touched");
+
+    // GUID_OPTIONS: bit 3 (raw thrust) is cleared, others kept; absent is not "missing".
+    c = check_fc_failsafe({{"FS_GCS_ENABLE", 5}, {"FS_GCS_TIMEOUT", 40}, {"FS_THR_ENABLE", 3},
+                           {"FS_OPTIONS", 12}, {"GUID_OPTIONS", 8 + 1}}, 40.0);
+    check(c.writes.size() == 1 && write_of(c, "GUID_OPTIONS") == 1.0, "GUID_OPTIONS bit 3 cleared");
+    check(c.missing.empty(), "GUID_OPTIONS absent or present is never missing");
 }
 
 }  // namespace

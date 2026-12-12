@@ -180,6 +180,15 @@ FcFailsafeCheck check_fc_failsafe(const std::vector<std::pair<std::string, doubl
         want("FS_GCS_ENABLE", 0.0, 0.01);
     }
     want("FS_THR_ENABLE", 3.0, 0.01);
+    // GUID_OPTIONS bit 3 (8) makes the GUIDED_NOGPS thrust a raw throttle; the no-position
+    // landing needs it as a climb rate (0.5 = hold height), so the bit is cleared.
+    auto guided = have.find("GUID_OPTIONS");
+    if (guided != have.end()) {
+        long bits = std::lround(guided->second);
+        if (bits & 8) {
+            out.writes.push_back({"GUID_OPTIONS", static_cast<double>(bits & ~8L)});
+        }
+    }
     auto options = have.find("FS_OPTIONS");
     if (options == have.end()) {
         out.missing.push_back("FS_OPTIONS");
