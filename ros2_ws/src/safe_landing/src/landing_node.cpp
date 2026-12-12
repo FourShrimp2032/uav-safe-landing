@@ -26,6 +26,7 @@
 #include <mavros_msgs/msg/status_text.hpp>
 #include <mavros_msgs/msg/state.hpp>
 #include <mavros_msgs/srv/command_bool.hpp>
+#include <mavros_msgs/srv/command_long.hpp>
 #include <mavros_msgs/srv/set_mode.hpp>
 #include <opencv2/imgproc.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -48,7 +49,8 @@ namespace {
 
 enum class State {
     WaitFcu, Takeoff, WaitOffboard, GotoMission, Look, Move, Confirm,
-    Descend, Land, GoAround, Rtl, ForcedLand, Done
+    Descend, Land, GoAround, Rtl, ForcedLand, Done,
+    Brake   // link lost: stop in LOITER first, then search from where it stopped
 };
 
 const char *state_name(State state) {
@@ -66,6 +68,7 @@ const char *state_name(State state) {
         case State::Rtl: return "RTL";
         case State::ForcedLand: return "FORCED_LAND";
         case State::Done: return "DONE";
+        case State::Brake: return "BRAKE";
     }
     return "UNKNOWN";
 }
@@ -200,6 +203,10 @@ private:
     void go_around_state();
     void rtl();
     void forced_land();
+    void brake();
+    void start_failsafe_plan(const std::string &why);
+    void update_speed();
+    void beep(bool on);
 
     // --- link-loss failsafe ---
     // The watchdog runs on its own callback group and thread, so camera and LOOK
@@ -314,6 +321,22 @@ private:
     double guided_timeout_ = 1.5;
     double engage_deadline_ = 2.0;
     double retry_period_ = 0.3;
+    bool brake_first_ = true;          // link lost: LOITER to a stop before searching
+    double brake_stop_speed_ = 0.3;    // m/s: counts as stopped
+    double brake_max_s_ = 8.0;         // search anyway after this long in LOITER
+    double stable_speed_ = 0.2;        // m/s: over the spot this still before descending
+    double stable_time_ = 1.5;         // s, for this long
+    bool beep_enabled_ = true;
+    int beep_aux_function_ = 30;       // ArduPilot aux function: Lost Vehicle Sound
+    rclcpp::Client<mavros_msgs::srv::CommandLong>::SharedPtr command_client_;
+    bool beeping_ = false;             // fast group only
+    std::optional<Point3> speed_ref_pos_;
+    double speed_ref_time_ = -1e9;
+    double speed_window_start_ = -1e9; // start of the window speed_ was measured over
+    double speed_ = 1e9;               // m/s, over the last 0.5 s
+    std::optional<double> loiter_since_;
+    double brake_wanted_since_ = -1e9;
+    std::string failsafe_why_;
     int sysid_gcs_ = 255;
     unsigned int joystick_msgid_ = 0;
     int ch_gcs_ = -1;
@@ -474,6 +497,13 @@ SafeLandingNode::SafeLandingNode()
     guided_timeout_ = declare_parameter<double>("failsafe_guided_timeout_s", 1.5);
     engage_deadline_ = declare_parameter<double>("failsafe_engage_deadline_s", 2.0);
     retry_period_ = declare_parameter<double>("failsafe_retry_s", 0.3);
+    brake_first_ = declare_parameter<bool>("failsafe_brake_first", true);
+    brake_stop_speed_ = declare_parameter<double>("failsafe_brake_stop_speed_mps", 0.3);
+    brake_max_s_ = declare_parameter<double>("failsafe_brake_max_s", 8.0);
+    stable_speed_ = declare_parameter<double>("target_stable_speed_mps", 0.2);
+    stable_time_ = declare_parameter<double>("target_stable_s", 1.5);
+    beep_enabled_ = declare_parameter<bool>("failsafe_beep", true);
+    beep_aux_function_ = declare_parameter<int>("failsafe_beep_aux_function", 30);
     sysid_gcs_ = declare_parameter<int>("failsafe_gcs_sysid", 255);
     double gcs_timeout = declare_parameter<double>("failsafe_gcs_timeout_s", 2.0);
     std::string joystick_topic = declare_parameter<std::string>("failsafe_joystick_topic", "");
@@ -562,6 +592,7 @@ SafeLandingNode::SafeLandingNode()
         "/landing/debug/feel_points", 2);
     arm_client_ = create_client<mavros_msgs::srv::CommandBool>("/mavros/cmd/arming");
     mode_client_ = create_client<mavros_msgs::srv::SetMode>("/mavros/set_mode");
+    command_client_ = create_client<mavros_msgs::srv::CommandLong>("/mavros/cmd/command");
 
     std::filesystem::create_directories(log_dir_);
     run_id_ = world_ + "_" + timestamp();
@@ -810,6 +841,7 @@ void SafeLandingNode::step() {
     if (position_ && !setpoint_) {
         setpoint_ = cv::Vec4d((*position_)[0], (*position_)[1], (*position_)[2], yaw());
     }
+    update_speed();
     // Once the link is lost the pilot does not get the vehicle back by switching
     // modes (even after reconnecting): enforce_failsafe_mode() overrides that.
     if (!failsafe_latched_ && offboard_seen_ && is_offboard_state(state_) &&
@@ -830,6 +862,7 @@ void SafeLandingNode::step() {
         case State::GoAround: go_around_state(); break;
         case State::Rtl: rtl(); break;
         case State::ForcedLand: forced_land(); break;
+        case State::Brake: brake(); break;
         case State::Done: break;
     }
     enforce_failsafe_mode();
@@ -1024,12 +1057,14 @@ void SafeLandingNode::move() {
         return;
     }
     setpoint_ = cv::Vec4d(target_->x, target_->y, ground_z_ + active_look_alt_, (*setpoint_)[3]);
-    if (horizontal_distance(*target_) < 0.4) {
+    // Over the spot and holding still (not drifting) before the confirm and the
+    // descent, which then only moves vertically.
+    if (horizontal_distance(*target_) < 0.4 && speed_ < stable_speed_) {
         if (!arrive_time_) {
             arrive_time_ = now_seconds();
         }
-        if (now_seconds() - *arrive_time_ > 1.0) {
-            change_state(State::Confirm, "over target (" + fixed(target_->x, 1) +
+        if (now_seconds() - *arrive_time_ > stable_time_) {
+            change_state(State::Confirm, "over target and stable (" + fixed(target_->x, 1) +
                          ", " + fixed(target_->y, 1) + ")");
         }
     } else {
@@ -1162,8 +1197,8 @@ void SafeLandingNode::descend() {
             return;
         }
     }
-    if (height < feel_start_agl_ + 0.5) {
-        heading += yaw_rate_ * 0.05;
+    if (feel_enabled_ && height < feel_start_agl_ + 0.5) {
+        heading += yaw_rate_ * 0.05;   // turn so the tilted beam sweeps the ground
     }
     setpoint_ = cv::Vec4d(target_->x, target_->y, z, heading);
 }
@@ -1299,6 +1334,7 @@ void SafeLandingNode::fast_tick() {
             failsafe_time_ = watchdog_->latched_at();
         }
         failsafe_latched_ = true;
+        beep(true);
         RCLCPP_ERROR(get_logger(), "LINK LOST: %s. Landing, and it stays that way even if "
                      "the link comes back.", watchdog_->reason().c_str());
         std_msgs::msg::String message;
@@ -1309,6 +1345,9 @@ void SafeLandingNode::fast_tick() {
     // Until the control thread has taken over (it may be busy with a camera frame),
     // do the one thing that matters from here: get out of the pilot's mode. GUIDED
     // holds position on ArduPilot. If the control thread never answers, land.
+    if (beeping_ && !fcu.armed) {
+        beep(false);   // down and disarmed
+    }
     if (control_engaged_ || !fcu.armed || fcu.mode == modes_.land) {
         return;
     }
@@ -1316,7 +1355,8 @@ void SafeLandingNode::fast_tick() {
         return;
     }
     bool overdue = now - watchdog_->latched_at() > engage_deadline_;
-    const std::string &wanted = overdue ? modes_.land : modes_.guided;
+    const std::string &wanted =
+        overdue ? modes_.land : (brake_first_ ? modes_.loiter : modes_.guided);
     if (fcu.mode == wanted) {
         return;
     }
@@ -1368,7 +1408,73 @@ void SafeLandingNode::engage_failsafe() {
         control_engaged_ = true;
         return;
     }
+    failsafe_why_ = "LINK LOST (" + reason + ")";
+    if (brake_first_) {
+        // Stop first: LOITER brakes the way the pilot is used to and holds where it
+        // stops. The search starts from there (brake()).
+        brake_wanted_since_ = now_seconds();
+        loiter_since_.reset();
+        if (position_) {
+            setpoint_ = cv::Vec4d((*position_)[0], (*position_)[1], (*position_)[2], yaw());
+        }
+        change_state(State::Brake, failsafe_why_ + ": stopping in " + modes_.loiter + " first");
+        control_engaged_ = true;
+        return;
+    }
+    start_failsafe_plan("");
+    control_engaged_ = true;
+}
 
+void SafeLandingNode::update_speed() {
+    if (!position_) {
+        return;
+    }
+    double now = now_seconds();
+    if (!speed_ref_pos_) {
+        speed_ref_pos_ = *position_;
+        speed_ref_time_ = now;
+        return;
+    }
+    double dt = now - speed_ref_time_;
+    if (dt >= 0.5) {
+        const Point3 &a = *speed_ref_pos_;
+        const Point3 &b = *position_;
+        speed_ = std::hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]) / dt;
+        speed_window_start_ = speed_ref_time_;
+        speed_ref_pos_ = *position_;
+        speed_ref_time_ = now;
+    }
+}
+
+void SafeLandingNode::brake() {
+    if (!position_) {
+        change_state(State::ForcedLand, failsafe_why_ + ": no position estimate, landing here");
+        return;
+    }
+    setpoint_ = cv::Vec4d((*position_)[0], (*position_)[1], (*position_)[2], yaw());
+    if (fcu_.mode != modes_.loiter) {
+        loiter_since_.reset();   // enforce_failsafe_mode() asks for it
+        return;
+    }
+    double now = now_seconds();
+    if (!loiter_since_) {
+        loiter_since_ = now;
+    }
+    double held = now - *loiter_since_;
+    bool stopped = held > 1.0 && speed_window_start_ >= *loiter_since_ &&
+                   speed_ < brake_stop_speed_;
+    if (stopped) {
+        start_failsafe_plan("stopped (" + fixed(speed_, 2) + " m/s) after " + fixed(held, 1) +
+                            " s, ");
+    } else if (held > brake_max_s_) {
+        start_failsafe_plan("still moving " + fixed(speed_, 2) + " m/s after " +
+                            fixed(held, 1) + " s, ");
+    }
+}
+
+void SafeLandingNode::start_failsafe_plan(const std::string &why) {
+    std::string reason = failsafe_why_;
+    guided_wanted_since_ = now_seconds();
     FailsafePlanInput input;
     input.position_known = position_.has_value();
     input.agl_m = agl();
@@ -1379,7 +1485,7 @@ void SafeLandingNode::engage_failsafe() {
     FailsafePlan plan = plan_failsafe_landing(input);
 
     if (plan.kind == FailsafePlan::Kind::ForceLand) {
-        change_state(State::ForcedLand, "LINK LOST (" + reason + "): " + plan.why);
+        change_state(State::ForcedLand, reason + ": " + why + plan.why);
     } else {
         // Hold here, then run the normal look / confirm / descend sequence from
         // the current position. Never climbs.
@@ -1393,9 +1499,8 @@ void SafeLandingNode::engage_failsafe() {
         static_bad_.clear();
         motion_.reset();
         setpoint_ = cv::Vec4d((*position_)[0], (*position_)[1], (*position_)[2], yaw());
-        change_state(State::GotoMission, "LINK LOST (" + reason + "): " + plan.why);
+        change_state(State::GotoMission, reason + ": " + why + plan.why);
     }
-    control_engaged_ = true;
 }
 
 void SafeLandingNode::enforce_failsafe_mode() {
@@ -1403,6 +1508,32 @@ void SafeLandingNode::enforce_failsafe_mode() {
         return;
     }
     double now = now_seconds();
+    if (state_ == State::Brake) {
+        if (fcu_.mode == modes_.land) {
+            change_state(State::ForcedLand, "link lost and the vehicle is landing: following");
+            return;
+        }
+        if (fcu_.mode == modes_.loiter) {
+            brake_wanted_since_ = now;
+            return;
+        }
+        if (now - brake_wanted_since_ > guided_timeout_) {
+            change_state(State::ForcedLand, "link lost and " + modes_.loiter +
+                         " was refused for " + fixed(now - brake_wanted_since_, 1) +
+                         " s: landing here");
+            return;
+        }
+        if (now - enforce_last_request_ >= retry_period_) {
+            std::lock_guard<std::mutex> lock(mode_mutex_);
+            if (mode_client_->service_is_ready()) {
+                auto request = std::make_shared<mavros_msgs::srv::SetMode::Request>();
+                request->custom_mode = modes_.loiter;
+                mode_client_->async_send_request(request);
+                enforce_last_request_ = now;
+            }
+        }
+        return;
+    }
     Phase phase = current_phase();
     if (fcu_.mode == modes_.guided) {
         guided_wanted_since_ = now;
@@ -1434,6 +1565,20 @@ void SafeLandingNode::enforce_failsafe_mode() {
             break;
         }
     }
+}
+
+void SafeLandingNode::beep(bool on) {
+    // ArduPilot aux function 30 (Lost Vehicle Sound) through MAV_CMD_DO_AUX_FUNCTION
+    // (218): switch high = loud repeating tone on the flight controller's buzzer, low = off.
+    if (!beep_enabled_ || !command_client_->service_is_ready()) {
+        return;
+    }
+    auto request = std::make_shared<mavros_msgs::srv::CommandLong::Request>();
+    request->command = 218;
+    request->param1 = static_cast<float>(beep_aux_function_);
+    request->param2 = on ? 2.0f : 0.0f;
+    command_client_->async_send_request(request);
+    beeping_ = on;
 }
 
 void SafeLandingNode::abort_to_fallback(const std::string &why) {

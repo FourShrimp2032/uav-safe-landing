@@ -44,6 +44,7 @@ public:
     FcFailsafeNode() : Node("fc_failsafe") {
         apply_ = declare_parameter<bool>("apply", true);
         gcs_timeout_ = declare_parameter<double>("gcs_timeout_s", 40.0);
+        gcs_failsafe_ = declare_parameter<bool>("gcs_failsafe", true);
         std::string param_node = declare_parameter<std::string>("param_node", "/mavros/param");
         std::string pull_service =
             declare_parameter<std::string>("pull_service", "/mavros/param/pull");
@@ -63,8 +64,10 @@ public:
                 armed_ = message->armed;
             });
         timer_ = create_wall_timer(std::chrono::seconds(1), [this] { tick(); });
-        RCLCPP_INFO(get_logger(), "fc_failsafe: %s FS_* on the flight controller (GCS timeout %.0f s)",
-                    apply_ ? "checking and setting" : "only checking", gcs_timeout_);
+        RCLCPP_INFO(get_logger(), "fc_failsafe: %s FS_* on the flight controller (GCS failsafe %s)",
+                    apply_ ? "checking and setting" : "only checking",
+                    gcs_failsafe_ ? ("Land after " + std::to_string(static_cast<int>(gcs_timeout_)) +
+                                     " s").c_str() : "off");
     }
 
 private:
@@ -151,11 +154,13 @@ private:
             }
         }
         current_ = current;
-        check_ = check_fc_failsafe(current, gcs_timeout_);
+        check_ = check_fc_failsafe(current, gcs_timeout_, gcs_failsafe_);
 
-        if (current.empty()) {
-            // The list is still being fetched: wait for it (it takes a few seconds).
-            if (now() - stage_since_ > 120.0 && !warned_missing_) {
+        // Right after boot MAVROS may still be fetching the list and hold only some of the
+        // four: keep reading for up to 2 min before calling any of them missing.
+        bool waiting = now() - stage_since_ < 120.0;
+        if (current.empty() || (!check_.missing.empty() && waiting)) {
+            if (!waiting && !warned_missing_) {
                 warned_missing_ = true;
                 report("flight controller parameters still not available after 2 min", true);
             }
@@ -281,6 +286,7 @@ private:
 
     bool apply_ = true;
     double gcs_timeout_ = 40.0;
+    bool gcs_failsafe_ = true;
     std::shared_ptr<rclcpp::AsyncParametersClient> params_;
     rclcpp::Client<mavros_msgs::srv::ParamPull>::SharedPtr pull_client_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;

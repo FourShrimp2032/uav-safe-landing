@@ -90,9 +90,9 @@ double LinkWatchdog::silence(int channel, double now) const {
 
 ModeNames mode_names(const std::string &autopilot) {
     if (autopilot == "ardupilot") {
-        return {"GUIDED", "LAND", "RTL"};
+        return {"GUIDED", "LAND", "RTL", "LOITER"};
     }
-    return {"OFFBOARD", "AUTO.LAND", "AUTO.RTL"};
+    return {"OFFBOARD", "AUTO.LAND", "AUTO.RTL", "AUTO.LOITER"};
 }
 
 ModeDecision enforce_mode(bool latched, Phase phase, const std::string &current_mode,
@@ -162,7 +162,7 @@ bool statustext_is_failsafe(const std::string &text,
 }
 
 FcFailsafeCheck check_fc_failsafe(const std::vector<std::pair<std::string, double>> &current,
-                                  double gcs_timeout_s) {
+                                  double gcs_timeout_s, bool gcs_failsafe) {
     std::map<std::string, double> have(current.begin(), current.end());
     FcFailsafeCheck out;
     auto want = [&](const std::string &name, double value, double tolerance) {
@@ -173,8 +173,12 @@ FcFailsafeCheck check_fc_failsafe(const std::vector<std::pair<std::string, doubl
             out.writes.push_back({name, value});
         }
     };
-    want("FS_GCS_ENABLE", 5.0, 0.01);
-    want("FS_GCS_TIMEOUT", gcs_timeout_s, 0.05);
+    if (gcs_failsafe) {
+        want("FS_GCS_ENABLE", 5.0, 0.01);
+        want("FS_GCS_TIMEOUT", gcs_timeout_s, 0.05);
+    } else {
+        want("FS_GCS_ENABLE", 0.0, 0.01);
+    }
     want("FS_THR_ENABLE", 3.0, 0.01);
     auto options = have.find("FS_OPTIONS");
     if (options == have.end()) {

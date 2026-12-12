@@ -47,6 +47,8 @@ def generate_launch_description():
         DeclareLaunchArgument("rangefinder_port", default_value="/dev/ttyUSB0"),
         DeclareLaunchArgument("set_fc_failsafe", default_value="true"),
         DeclareLaunchArgument("fc_gcs_timeout_s", default_value="40.0"),
+        # false: FS_GCS_ENABLE = 0, for a ground station the flight controller cannot hear.
+        DeclareLaunchArgument("fc_gcs_failsafe", default_value="true"),
         # Site overrides (ground model, look height, landing radius, close look).
         DeclareLaunchArgument("site_config",
                               default_value=os.path.join(share, "config", "site_bare_indoor.yaml")),
@@ -68,7 +70,9 @@ def generate_launch_description():
              condition=IfCondition(LaunchConfiguration("with_rangefinder")), output="screen"),
         Node(package="safe_landing", executable="fc_failsafe_node", name="fc_failsafe",
              parameters=[{"gcs_timeout_s": ParameterValue(LaunchConfiguration("fc_gcs_timeout_s"),
-                                                          value_type=float)}],
+                                                          value_type=float),
+                          "gcs_failsafe": ParameterValue(LaunchConfiguration("fc_gcs_failsafe"),
+                                                         value_type=bool)}],
              condition=IfCondition(LaunchConfiguration("set_fc_failsafe")), output="screen"),
         Node(package="safe_landing", executable="landing_node", name="safe_landing",
              parameters=[os.path.join(share, "config", "params.yaml"),

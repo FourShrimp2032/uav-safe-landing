@@ -36,8 +36,11 @@ the real drone, a Raspberry Pi 5 with ArduPilot on a Stellar H7 V2.
 ### Link-loss failsafe
 
 The node watches the ground-station heartbeat (2 s), a joystick topic (1 s) and the autopilot's
-own "GCS Failsafe" / "Radio Failsafe" messages. On a loss while armed it **latches**: the drone
-goes to `GUIDED`, then looks and lands as above. Below 4 m (2.5 m indoors), or without a camera,
+own "GCS Failsafe" / "Radio Failsafe" messages. On a loss while armed it **latches**, turns on
+the flight controller's buzzer (Lost Vehicle Sound, until disarm), switches to `LOITER` and waits
+until the drone has stopped (under 0.3 m/s, at most 8 s). From where it stopped it goes to
+`GUIDED`, looks and moves to the chosen spot, holds there until it is still (under 0.2 m/s for
+1.5 s) and then descends straight down: only height changes, no sideways moves or turning. Below 4 m (2.5 m indoors), or without a camera,
 it lands straight down. It never climbs and never returns home without a link. A reconnect is
 only logged; a pilot switching modes is overridden every 0.3 s. Only a disarm or a restart of
 the node ends it.
@@ -223,8 +226,11 @@ sim/, tools/, docker/          simulation worlds, tools, container
 - **Ultrasonic rangefinder driver** (`ultrasonic_node`) reads the real sensor (~10 readings/s with
   valid checksums in the first recording); its distances have not been checked against a tape
   measure yet.
-- **ArduPilot parameters** are set by `fc_failsafe_node` through MAVROS. Check its log line on
-  the real flight controller once.
+- **ArduPilot parameters** are set by `fc_failsafe_node` through MAVROS. On the drone's
+  Stellar H7 V2 (ArduCopter 4.6.3) it changed `FS_GCS_ENABLE` 0 -> 5, `FS_GCS_TIMEOUT` 5 -> 40 and
+  `FS_OPTIONS` 16 -> 12 (`FS_THR_ENABLE` was already 3) and read them back. Since then the flight
+  controller will not arm without the ground station and the radio connected
+  ("PreArm: GCS failsafe on", "PreArm: Radio failsafe on").
 - **After a link-loss landing** the latch stays set until the node restarts: reboot (or
   `sudo systemctl restart safe-landing`) before the next flight.
 - **Unverified on the bench:** whether the Pi sees the ground station's heartbeat through MAVROS,

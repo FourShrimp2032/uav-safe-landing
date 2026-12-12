@@ -69,6 +69,7 @@ struct ModeNames {
     std::string guided;   // the mode that accepts position setpoints
     std::string land;
     std::string rtl;
+    std::string loiter;   // brakes to a stop and holds there
 };
 
 // "ardupilot" -> GUIDED / LAND / RTL; anything else -> PX4's names.
@@ -158,7 +159,9 @@ constexpr long kFsOptContinuePilotOnGcs = 16;    // bit 4
 // FS_THR_ENABLE = 3 (always Land), FS_OPTIONS: bits 2 and 3 set; bits 0, 1 and 4 cleared
 // (each would let a failsafe carry on without landing); any other bit kept.
 // `current` holds what the flight controller reported; absent names go to `missing`.
+// gcs_failsafe = false: FS_GCS_ENABLE = 0 instead (for a ground station whose link only
+// goes down to the app: the flight controller never hears it and would refuse to arm).
 FcFailsafeCheck check_fc_failsafe(const std::vector<std::pair<std::string, double>> &current,
-                                  double gcs_timeout_s);
+                                  double gcs_timeout_s, bool gcs_failsafe = true);
 
 }  // namespace safe_landing

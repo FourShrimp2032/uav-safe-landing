@@ -119,7 +119,8 @@ void test_disabled_channel() {
 
 void test_mode_names() {
     ModeNames ardu = mode_names("ardupilot");
-    check(ardu.guided == "GUIDED" && ardu.land == "LAND" && ardu.rtl == "RTL",
+    check(ardu.guided == "GUIDED" && ardu.land == "LAND" && ardu.rtl == "RTL" &&
+              ardu.loiter == "LOITER",
           "ArduPilot mode names");
     ModeNames px4 = mode_names("px4");
     check(px4.guided == "OFFBOARD" && px4.land == "AUTO.LAND" && px4.rtl == "AUTO.RTL",
@@ -248,6 +249,16 @@ void test_fc_failsafe_params() {
     c = check_fc_failsafe({{"FS_GCS_ENABLE", 5}, {"FS_THR_ENABLE", 3}}, 40.0);
     check(c.missing.size() == 2, "missing parameters are reported");
     check(c.writes.empty(), "nothing written for missing parameters");
+
+    // Ground-station failsafe switched off: FS_GCS_ENABLE 0, timeout left alone.
+    c = check_fc_failsafe(
+        {{"FS_GCS_ENABLE", 5}, {"FS_GCS_TIMEOUT", 40}, {"FS_THR_ENABLE", 3}, {"FS_OPTIONS", 12}},
+        40.0, false);
+    check(c.writes.size() == 1 && write_of(c, "FS_GCS_ENABLE") == 0.0, "gcs off: FS_GCS_ENABLE -> 0");
+    c = check_fc_failsafe(
+        {{"FS_GCS_ENABLE", 0}, {"FS_GCS_TIMEOUT", 5}, {"FS_THR_ENABLE", 3}, {"FS_OPTIONS", 12}},
+        40.0, false);
+    check(c.writes.empty(), "gcs off: timeout not touched");
 }
 
 }  // namespace
